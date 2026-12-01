@@ -1,0 +1,236 @@
+/**
+ * 压缩：对照 DSH packages/compaction/compaction-basic/src/region.ts。
+ *
+ * 三条关键逻辑：
+ *   1. 从 surface 挑一段区间（永远跳过第 0 号节点 = 系统提示词）
+ *   2. 把这段投影成消息，交给 summarizer 生成摘要
+ *   3. 追加一条带 surfaceOp:'replace' 的 user/message —— 1 个节点替换整段
+ *
+ * 日志一条都不删。被遮蔽的事件原地不动，只是 surface 不再指向它们。
+ */
+
+import type { Message } from "../domain/index.ts";
+import type { Session } from "./session.ts";
+
+const SUMMARY_OPEN = "<compacted-summary>";
+const SUMMARY_CLOSE = "</compacted-summary>";
+
+const CHECKPOINT_PREAMBLE =
+  "这是自动生成的检查点，浓缩了此前一段对话以释放上下文。把其中的内容当作已确立的背景，不要复述它，直接从后面的消息继续任务，也不要提及这个检查点本身。";
+
+/** 摘要指令：照搬 DSH 的 8 段结构，因为那 8 段是它的经验沉淀。 */
+export const COMPACTION_INSTRUCTION = `你是一个压缩引擎。把上面的对话浓缩成结构化检查点，让另一个模型能在不损失关键上下文的情况下继续工作。
+
+严格按下面的 Markdown 结构输出，每一节都要保留，顺序不变。用简短的条目，不要写段落。空的一节写 "(none)"，不要省略任何一节。
+
+## Primary Request and Intent
+- [用户最初和演变的目标；措辞重要时逐字引用]
+
+## Key Technical Concepts
+- [技术栈、框架、约定]
+
+## Files and Code
+- [精确路径：为什么重要，关键改动或片段]
+
+## Errors and Fixes
+- [错误：如何解决，以及相关用户反馈]
+
+## Pending Jobs
+- [明确要求但尚未完成的工作]
+
+## Current Work
+- [检查点这一刻正在做什么]
+
+## Next Step
+- [紧接最近请求的下一步动作，或 "(none)"]
+
+## Critical Context
+- [决策及其理由、约束、用户偏好、未决问题、继续所需的数据]
+
+规则：
+- 保留精确的文件路径、命令、错误字符串、标识符、数值、函数签名。
+- 忠实记录用户反馈与明确指令，尤其是纠正。
+- 如果对话里已有 <compacted-summary> 块，那是之前的检查点：不要照抄，保留仍成立的事实、丢掉过时的、把新信息合并进同一结构。
+- 只输出检查点文本，不要调用工具。`;
+
+export interface Summarizer {
+  (messages: Message[]): Promise<string>;
+}
+
+export interface CompactOptions {
+  keepLast: number;
+  minShadow?: number;
+  summarize: Summarizer;
+}
+
+export interface CompactResult {
+  compacted: boolean;
+  reason?: string;
+  /** 本次压了几段（锚点会把区间切成多段） */
+  regions: number;
+  shadowed?: number;
+  summaryChars?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+}
+
+/** 粗略 token 估算：中日韩约 1 token/字，英文约 3.6 字符/token。 */
+export function estimateText(s: string): number {
+  if (!s) return 0;
+  let cjk = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x2e80 && c <= 0x9fff) cjk++;
+  }
+  return Math.ceil(cjk * 1.05 + (s.length - cjk) / 3.6);
+}
+
+export function estimateMessages(messages: Message[]): number {
+  let n = 0;
+  for (const m of messages) {
+    for (const b of m.content) {
+      if (b.type === "text") n += estimateText(b.text);
+    else if (b.type === "image") n += Math.max(1, Math.ceil((b.image.width * b.image.height) / 750));
+      else if (b.type === "tool-call") n += estimateText(b.name) + estimateText(JSON.stringify(b.input)) + 12;
+      else n += estimateText(b.content) + 12;
+    }
+  }
+  return n;
+}
+
+interface Run {
+  start: number;
+  end: number;
+}
+
+/**
+ * 从区间里切出所有「连续且不含受保护节点」的段。
+ * 锚点就是不压缩的边界：它们把可压缩区间切成若干段，各段独立压缩。
+ */
+function splitRuns(session: Session, nodes: readonly number[], first: number, last: number): Run[] {
+  const runs: Run[] = [];
+  let start = -1;
+  for (let i = first; i < last; i++) {
+    const blocked = session.isProtected(nodes[i]);
+    if (blocked) {
+      if (start !== -1) {
+        runs.push({ start, end: i });
+        start = -1;
+      }
+      continue;
+    }
+    if (start === -1) start = i;
+  }
+  if (start !== -1) runs.push({ start, end: last });
+  return runs;
+}
+
+export async function compact(session: Session, opts: CompactOptions): Promise<CompactResult> {
+  const nodes = session.nodes;
+  const minShadow = opts.minShadow ?? 2;
+  const tokensBefore = estimateMessages(session.deriveMessages());
+
+  const first = 1; // 节点 0 = 系统提示词，受保护
+  const last = nodes.length - opts.keepLast;
+  if (last <= first) {
+    return { compacted: false, regions: 0, reason: `可压缩区间不足（需要 ${minShadow}，实际 ${Math.max(0, last - first)}）` };
+  }
+
+  // 锚点把区间切成多段；每段各自修边界、各自压缩。
+  const runs = splitRuns(session, nodes, first, last);
+
+  let regions = 0;
+  let shadowedTotal = 0;
+  let summaryChars = 0;
+  const skipped: string[] = [];
+
+  for (const run of runs) {
+    let end = run.end;
+
+    // 边界对齐：不能切断 tool-call / tool-result 配对
+    // DSH 原文："... is not a balanced boundary (would split a step's tool-call/result pair)"
+    while (end < nodes.length && !session.isProtected(nodes[end]) && !isBalancedBoundary(session, nodes, end)) {
+      end++;
+    }
+    while (end > run.start && !isBalancedBoundary(session, nodes, end)) {
+      end--;
+    }
+    if (end - run.start < minShadow) {
+      skipped.push(`[${run.start},${run.end}) 对齐后不足 ${minShadow}`);
+      continue;
+    }
+
+    const region = nodes.slice(run.start, end);
+    const startSeq = region[0];
+    const endSeq = region[region.length - 1];
+
+    const regionMessages: Message[] = [];
+    for (const seq of region) {
+      const m = session.deriveEventMessage(session.log[seq]);
+      if (m) regionMessages.push(m);
+    }
+    if (regionMessages.length === 0) {
+      skipped.push(`[${run.start},${run.end}) 无可投影消息`);
+      continue;
+    }
+
+    const body = await opts.summarize(regionMessages);
+    const text = `${CHECKPOINT_PREAMBLE}\n\n${SUMMARY_OPEN}\n${body.trim()}\n${SUMMARY_CLOSE}`;
+
+    // 先写摘要事件（纯日志，不进 surface）
+    const summaryEvent = session.append("compaction/summary", {
+      shadowedSeqs: region,
+      originalMessages: regionMessages.length,
+      summary: text,
+    });
+
+    // 再写 replace：sourceEventSeqs 必须覆盖全部被遮蔽节点
+    session.append(
+      "user/message",
+      { message: { role: "user", content: [{ type: "text", text }] } satisfies Message },
+      { op: "replace", startSeq, endSeq, sourceEventSeqs: [summaryEvent.event.seq, ...region] },
+    );
+
+    regions++;
+    shadowedTotal += region.length;
+    summaryChars += text.length;
+  }
+
+  if (regions === 0) {
+    return {
+      compacted: false,
+      regions: 0,
+      reason: skipped.length > 0 ? skipped.join("; ") : "没有可压缩的区间",
+      tokensBefore,
+    };
+  }
+
+  return {
+    compacted: true,
+    regions,
+    shadowed: shadowedTotal,
+    summaryChars,
+    tokensBefore,
+    tokensAfter: estimateMessages(session.deriveMessages()),
+  };
+}
+
+/**
+ * 边界 k 是否"平衡"：把 surface 切成 [0,k) 与 [k,n) 时，两半都不能有残缺的工具配对。
+ *  - 保留区以 tool/result 开头 → 它的 tool-call 在被遮蔽区 → 孤儿结果
+ *  - 被遮蔽区以带工具调用的 assistant 结尾 → 它的结果在保留区 → 半截调用
+ */
+function isBalancedBoundary(session: Session, nodes: readonly number[], k: number): boolean {
+  if (k <= 0 || k >= nodes.length) return true;
+  const nextNode = session.log[nodes[k]];
+  if (!nextNode) return true;
+  if (nextNode.type === "tool/result") return false;
+
+  const prevNode = session.log[nodes[k - 1]];
+  if (!prevNode) return true;
+  if (prevNode.type === "assistant/message") {
+    const msg = prevNode.data.message as Message | undefined;
+    if (msg?.content.some((b) => b.type === "tool-call")) return false;
+  }
+  return true;
+}

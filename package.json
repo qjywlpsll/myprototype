@@ -1,0 +1,18 @@
+{
+  "name": "myprototype-harness",
+  "version": "0.2.0",
+  "private": true,
+  "packageManager": "pnpm@11.28.5",
+  "type": "module",
+  "description": "一个可用的 agent harness：事件日志 + surface 投影 + turn/step 循环 + 带策略检查点的工具层。零运行时依赖。",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "dev": "node --watch src/main.ts",
+    "sessions": "node src/main.ts --list",
+    "web": "node src/server/index.ts",
+    "readonly": "node src/main.ts --policy readonly"
+  }
+}

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>myprototype · agent harness</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%23e2a45c'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+
+      <!-- 左侧会话栏：列表 / 新建 / 删除。窄屏变抽屉。 -->
+      <aside id="sessionbar" class="sessionbar">
+        <div class="sb-head">
+          <div class="logo"><span class="logo-mark">◇</span><span class="logo-text">myprototype</span></div>
+          <span id="sessionCount" class="sb-count" title="顶层会话数"></span>
+        </div>
+        <button id="newSessionBtn" class="new-session" title="清空当前会话，下一次发送会新建一个会话">
+          <span class="plus">＋</span> 新会话
+        </button>
+        <div class="sb-toggle-row">
+          <button id="archivedToggle" class="sb-toggle" type="button" title="查看已归档的会话">
+            🗄 已归档
+          </button>
+        </div>
+        <div id="sessionList" class="sb-list"><div class="sb-empty">加载中…</div></div>
+        <div class="sb-foot">
+          <div class="sb-line"><span class="sb-dot"></span><span id="modelLabel">—</span></div>
+          <div class="sb-hint">会话按 JSONL 存在 sessions/，刷新页面会自动接回当前会话</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <header class="topbar">
+          <button id="menuBtn" class="icon-btn menu-btn" title="会话列表" aria-label="会话列表">☰</button>
+          <div class="brand">
+            <span class="dot" id="statusDot" title="空闲 / 运行中"></span>
+            <div class="brand-text">
+              <strong id="sessionTitle">新会话</strong>
+              <span class="sub" id="sessionLabel">未开始</span>
+            </div>
+          </div>
+          <div class="controls">
+            <span id="modelChip" class="model-chip" title="当前模型">—</span>
+            <label class="field" title="readonly 只读；ask 写/执行要在页面上点确认；allow 全放行">
+              策略
+              <select id="policy">
+                <option value="readonly" selected>readonly</option>
+                <option value="ask">ask</option>
+                <option value="allow">allow</option>
+              </select>
+            </label>
+            <button id="sideToggle" class="icon-btn side-toggle" title="信息面板" aria-label="信息面板">▤</button>
+            <button id="stopBtn" class="btn danger" disabled>停止</button>
+          </div>
+        </header>
+
+        <main class="layout">
+          <section class="stream-wrap">
+            <div id="stream" class="stream"></div>
+
+            <div id="welcome" class="welcome">
+              <div class="welcome-mark">◇</div>
+              <h1>myprototype · agent harness</h1>
+              <p class="welcome-sub">事件日志驱动的 agent 运行时。说一句话，剩下的步骤会以可折叠的方式显示在下面。</p>
+              <div class="welcome-hints">
+                <div class="hint-card"><span class="hint-key">Enter</span> 发送 · <span class="hint-key">Shift+Enter</span> 换行</div>
+                <div class="hint-card">可以直接粘贴图片</div>
+                <div class="hint-card">会话会自动保存，刷新页面接回当前会话</div>
+              </div>
+            </div>
+
+            <button id="swimToBottom" class="jump hidden">↓ 有新内容</button>
+          </section>
+
+          <aside id="sidePanel" class="side">
+            <div class="card">
+              <h3>会话 <span id="ctxBadge" class="badge">—</span></h3>
+              <dl id="stats">
+                <dt>日志</dt><dd id="stLog">—</dd>
+                <dt>surface</dt><dd id="stNodes">—</dd>
+                <dt>投影</dt><dd id="stDerived">—</dd>
+                <dt>步数</dt><dd id="stSteps">—</dd>
+              </dl>
+              <div class="ctx">
+                <div class="ctx-head">
+                  <span>上下文</span>
+                  <span id="ctxText">—</span>
+                </div>
+                <div class="bar"><div id="ctxBar" class="bar-fill"></div></div>
+              </div>
+              <div class="tokens">
+                <span id="tokIn">↑0</span>
+                <span id="tokOut">↓0</span>
+              </div>
+              <div class="mix" id="mixLine">—</div>
+            </div>
+
+            <div class="card">
+              <h3>锚点 <span id="anchorCount" class="badge">0</span></h3>
+              <ul id="anchors" class="anchors"><li class="empty">暂无</li></ul>
+            </div>
+
+            <div class="card">
+              <h3>计划模式 <span id="planBadge" class="badge">关</span></h3>
+              <div id="plan" class="plan-mode"><span class="empty">只在调研/设计阶段开启</span></div>
+            </div>
+
+            <div class="card">
+              <h3>目标 <span id="goalBadge" class="badge">无</span></h3>
+              <div id="goal" class="goal"><span class="empty">暂无（跨轮任务时模型会建）</span></div>
+            </div>
+
+            <div class="card">
+              <h3>任务清单 <span id="todoCount" class="badge">0</span></h3>
+              <ul id="todos" class="todos"><li class="empty">暂无（多步任务时模型会维护）</li></ul>
+            </div>
+
+            <div class="card">
+              <h3>子代理 / 阶段</h3>
+              <ul id="agents" class="agents"><li class="empty">暂无</li></ul>
+            </div>
+          </aside>
+        </main>
+
+        <footer class="composer">
+          <div id="attach-tray" class="attach-tray hidden"></div>
+          <div class="composer-inner">
+            <div class="composer-tools">
+              <button id="plan-btn" class="btn ghost" title="计划模式：只读调研，提交计划待批准（下一次发送生效）">计划</button>
+              <button id="attach-btn" class="btn ghost" title="附加图片（也可以直接粘贴）">图片</button>
+              <input id="attach-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" />
+            </div>
+            <div class="composer-box">
+              <textarea id="input" rows="1" placeholder="输入任务，Enter 发送，Shift+Enter 换行（可以直接粘贴图片）"></textarea>
+              <button id="runBtn" class="send-btn" title="发送">↑</button>
+            </div>
+          </div>
+          <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · 运行中发送 = 补充信息</div>
+        </footer>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

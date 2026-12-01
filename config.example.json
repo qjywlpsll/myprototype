@@ -1,0 +1,5 @@
+{
+  "baseUrl": "https://api.deepseek.com/anthropic",
+  "apiKey": "sk-your-key-here",
+  "model": "deepseek-flash"
+}
