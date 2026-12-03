@@ -56,7 +56,7 @@ import { neutralizeClosingTag } from "./system-reminder.ts";
 export interface PromptContext {
   cwd: string;
   platform: string;
-  /** 策略名：readonly / ask / allow */
+  /** 策略名：readonly / ask / allow / trust */
   policy: string;
   model: string;
   /** 当前工具集（子代理收窄后与父级不同） */

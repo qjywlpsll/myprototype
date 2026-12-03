@@ -44,12 +44,13 @@
           </div>
           <div class="controls">
             <span id="modelChip" class="model-chip" title="当前模型">—</span>
-            <label class="field" title="readonly 只读；ask 写/执行要在页面上点确认；allow 全放行">
+            <label class="field" title="readonly 只读；ask 写/执行要在页面上点确认；allow 全放行；trust 完全信任（不审批、无路径围栏、本机全盘读写删改）">
               策略
               <select id="policy">
                 <option value="readonly" selected>readonly</option>
                 <option value="ask">ask</option>
                 <option value="allow">allow</option>
+                <option value="trust">trust</option>
               </select>
             </label>
             <button id="sideToggle" class="icon-btn side-toggle" title="信息面板" aria-label="信息面板">▤</button>

@@ -2,6 +2,7 @@ import { wrapSystemReminder } from "./system-reminder.ts";
 import { projectTodos } from "./todo.ts";
 import { projectGoal } from "./goal.ts";
 import { projectPlanMode } from "./plan-mode.ts";
+import { normalizePolicyName } from "./policy-modes.ts";
 
 /**
  * 运行时上下文（阶段 0 · 洞 0.4）。
@@ -67,7 +68,7 @@ export interface RuntimeContextInput {
   cwd: string;
   /** process.platform */
   platform: string;
-  /** 策略名：readonly / ask / allow */
+  /** 策略名：readonly / ask / allow / trust */
   policy: string;
   model: string;
   /** 距上一次模型请求的毫秒数（第一次请求时没有） */
@@ -220,14 +221,16 @@ export function defaultTimeZone(): string {
  */
 export function policyNote(policy: string): string {
   const name = policy.trim() || "unknown";
-  switch (name.toLowerCase()) {
+  switch (normalizePolicyName(name)) {
     case "readonly":
-    case "read-only":
       return "只读 —— 写入/执行类调用会被**直接拒绝**；需要改动请让用户切换策略，不要反复尝试被拒的操作。";
     case "ask":
       return "逐次审批 —— 写入/执行类调用会请用户批准；被拒时不要原样重试，先问用户或换方案。";
     case "allow":
-      return "全放行 —— 写入/执行类调用不需要批准（仍受路径围栏约束）；破坏性操作前仍应先说明。";
+      return "全放行 —— 写入/执行类调用不需要批准（仍受沙箱边界约束）；破坏性操作前仍应先说明。";
+    case "trust":
+      return "完全信任 —— 不审批、无路径围栏：本机任意路径可读、可写、可删改，shell 不受沙箱限制；" +
+        "破坏性操作前先说明，不要拿不可逆动作做试探。";
     default:
       return name;
   }

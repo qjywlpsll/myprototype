@@ -32,6 +32,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Session } from "./session.ts";
+import { isTrustPolicy } from "./policy-modes.ts";
 
 import type { SandboxMode } from "../domain/index.ts";
 
@@ -153,6 +154,23 @@ export function resolveSandboxMode(
     if (typeof raw === "string" && SANDBOX_MODES.includes(raw as SandboxMode)) mode = raw as SandboxMode;
   }
   return mode;
+}
+
+/**
+ * 本次调用的**生效**沙箱模式 = 策略覆盖 + 会话日志。
+ *
+ * 为什么覆盖放在这里：`trust`（完全信任）的语义就是"本机全盘"，用户切到它之后
+ * 沙箱必须立刻放开；而沙箱模式本身是会话级状态（`/sandbox` 写进日志）。
+ * 两个轴交叉时**以策略为准**，否则会出现"选了完全信任、写工作区外仍被拒"的自相矛盾状态。
+ * 反过来，切回其它策略时会话里的沙箱模式自动恢复生效 —— 覆盖是无状态的，不写日志。
+ */
+export function sandboxModeForPolicy(
+  policyName: string,
+  events: ReadonlyArray<{ type: string; data?: Record<string, unknown> }>,
+  deployDefault: SandboxMode,
+): SandboxMode {
+  if (isTrustPolicy(policyName)) return "danger-full-access";
+  return resolveSandboxMode(events, deployDefault);
 }
 
 // ─────────────────────── 路径边界 ───────────────────────

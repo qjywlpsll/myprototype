@@ -40,6 +40,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | Web UI       | `node src/server/index.ts`                                  | 固定绑 `127.0.0.1`，端口 `PORT` 环境变量，默认 **7317** |
 | 换端口       | `$env:PORT=7399; node src/server/index.ts`                  | 7317 被占时用                                                     |
 | 只读/全放行  | `--policy readonly` / `--policy allow -y`                 | 见 §4.2 的模式轴                                                 |
+| 完全信任     | `--policy trust`                                            | **不审批、无路径围栏、沙箱放开**，本机任意路径可读写删改（见 §4.2） |
 | 换个工作目录 | `--cwd D:\some\where`                                       | ⚠️ 它会把会话目录切过去并**保留**（等于替你 `cd`）      |
 | 继续旧会话   | `--resume s_xxxx`                                           | 只恢复历史，不恢复运行态（见 §4.3）                              |
 | 列会话       | `node src/main.ts --list`                                   | 会话 id / 时间 / 事件数 / 首条消息                                |
@@ -51,7 +52,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | 参数                                     | 作用                                                                        |
 | ---------------------------------------- | --------------------------------------------------------------------------- |
 | `-p, --prompt <text>`                  | 一次性执行                                                                  |
-| `--policy <name>`                      | `allow` / `ask`（默认） / `readonly`                                  |
+| `--policy <name>`                      | `readonly` / `ask`（默认） / `allow` / `trust`                          |
 | `--sandbox <mode>`                     | `read-only` / `workspace-write` / `danger-full-access`（覆盖 config） |
 | `-y, --yes`                            | 自动批准所有审批（无人值守）                                                |
 | `-q, --quiet`                          | 不打印工具输出                                                              |
@@ -92,7 +93,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 | 类别 | 工具                                                                                                   | 关键限制                                                                                                                                                                                          |
 | ---- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 文件 | `read_file` `write_file` `edit_file` `list_dir` `grep`                                       | 受 policy 路径围栏约束；`edit_file` 要求 `old_string` 唯一                                                                                                                                    |
+| 文件 | `read_file` `write_file` `edit_file` `list_dir` `grep`                                       | 受 policy 路径围栏约束（`trust` 下无围栏、可碰本机任意路径）；`edit_file` 要求 `old_string` 唯一                                                                                                                                    |
 | 命令 | `run_shell`                                                                                          | 持久会话（cd/变量活过调用）；**heredoc 会吞哨兵 → 超时**；超时即杀                                                                                                                         |
 | 后台 | `job_list` `job_output` `job_kill`                                                               | 独立进程，**不共享**持久 shell 的 cd/变量；日志落 `shell-output/`                                                                                                                         |
 | 联网 | `web_search` `web_fetch`                                                                           | 走 DeepSeek API；**服务端在 ~20,480 字符处就截断**（比我们的 30k 上限更小）                                                                                                                 |
@@ -108,10 +109,19 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 | 轴                | 取值                                                                            | 管什么                                                 | 默认                                   |
 | ----------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------- |
-| **policy**  | `readonly` / `ask` / `allow`                                              | 工具**能不能做**（按 risk：read/write/exec/net） | `ask`                                |
+| **policy**  | `readonly` / `ask` / `allow` / `trust`                                   | 工具**能不能做**（按 risk：read/write/exec/net） | `ask`                                |
 | **sandbox** | `read-only` / `workspace-write` / `danger-full-access` + `sandboxShell` | 命令**在哪跑**（OS 级隔离）                      | `read-only` + `sandboxShell: true` |
 
 **这两条不是一回事**：policy 描述"工具本身的直接副作用"，sandbox 描述"进程被关在什么笼子里"。
+
+**`trust`（完全信任）是唯一会改沙箱的策略。** `readonly` / `ask` / `allow` 只管"要不要审批"，
+工作区外的写仍然受 sandbox 约束 —— 每次越界写都要在**那一次调用**里带 `sandbox_permissions` + `justification`
+申请升权（**只对当次生效**，下一次还得再申请）。`trust` 把生效沙箱直接抬到 `danger-full-access`：
+不弹审批、不挂路径围栏，本机任意路径可读 / 可写 / 可删改，shell 也不再要求沙箱后端 ——
+适合"这台机器本身就是我的沙箱"的场景。
+
+它**只由用户显式选择生效**（`--policy trust`、REPL `/policy trust`、`HARNESS_POLICY=trust`、Web 页面的策略下拉），默认仍是 `ask`。
+在 `trust` 下 `/sandbox` 的切换不会生效（会被策略盖住），切回其它策略后会话里的沙箱模式自动恢复。
 
 **Windows 上的硬事实**（实测三种模式）：
 
@@ -147,6 +157,7 @@ danger-full-access → 放行（backend=none）
 | 层                       | 是不是边界                       | 靠什么                                                                                   |
 | ------------------------ | -------------------------------- | ---------------------------------------------------------------------------------------- |
 | policy 路径围栏          | **语义边界**，不是 OS 沙箱 | 工具实现里判断路径是否在 cwd 内                                                          |
+| `policy=trust`           | **不是边界**（主动放弃）   | 不审批 + 沙箱强制 `danger-full-access`；写 / 删 / 执行不再有任何围栏                |
 | `run_shell`（Windows） | **审批即边界**             | policy + 人工确认；`sandboxShell:false`                                                |
 | `workflow`             | **真边界**（文件级）       | `node --permission` 子进程，无 fs 权限即 `ERR_ACCESS_DENIED`                         |
 | shell（Linux/macOS）     | 真边界                           | bwrap / sandbox-exec（`detectBackend()` 自动选）                                       |

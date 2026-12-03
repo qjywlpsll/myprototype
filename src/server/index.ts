@@ -7,7 +7,7 @@
  *   GET    /                    页面
  *   GET    /api/events          SSE 事件流（?since=N 只补 N 之后的事件）
  *   GET    /api/state           侧栏状态（会话统计 / 计量 / 锚点 / 子代理 / 待回答）
- *   POST   /api/run             启动一次运行 { task, policy }（同一活动会话内多轮追加）
+ *   POST   /api/run             启动一次运行 { task, policy }（同一活动会话内多轮追加；policy: readonly/ask/allow/trust）
  *   POST   /api/answer          回答模型提的问题 { id, answer }
  *   POST   /api/stop            取消当前运行
  *
@@ -35,6 +35,7 @@ import type { McpAttachResult } from "../mcp/tools.ts";
 import type { LspManager } from "../lsp/manager.ts";
 import { DeepSeekLlm } from "../adapters/llm.ts";
 import { policyByName } from "../adapters/policy.ts";
+import { normalizePolicyName } from "../core/policy-modes.ts";
 import { AutoApproveChannel } from "../adapters/approval.ts";
 import { WebApprovalChannel } from "./approval.ts";
 import { WebQuestionChannel } from "./question.ts";
@@ -553,7 +554,7 @@ async function startRun(
     idleTimeoutMs: cfg.llmIdleTimeoutMs,
     ...(attachments ? { attachments } : {}),
   });
-  // policy=ask 时用 Web 审批通道（真的会停下来等页面按钮）；否则自动放行
+  // policy=ask 时用 Web 审批通道（真的会停下来等页面按钮）；readonly / allow / trust 自动放行
   const webApprovals =
     policyName === "ask"
       ? new WebApprovalChannel({ persistPath: path.join(SESSIONS_DIR, "approvals.json") })
@@ -564,7 +565,7 @@ async function startRun(
     ? new WebQuestionChannel({ waitMs: cfg.askUserWaitMs })
     : undefined;
 
-  // UI 只有 readonly / allow 两档，审批通道不会是瓶颈
+  // UI 有四档（readonly / ask / allow / trust）；只有 ask 需要审批通道
   const hub = new SubagentHub({
     llm,
     model: cfg.model,
@@ -1075,7 +1076,11 @@ const server = http.createServer(async (req, res) => {
       const active = body.active === true;
       const task = String(body.task ?? "").trim();
       if (active && task) {
-        await startRun(task, String(body.policy ?? "readonly"), [], true);
+        const planPolicy = normalizePolicyName(String(body.policy ?? "readonly"));
+        if (!planPolicy) {
+          return json(res, 400, { error: "policy 只能是 readonly / ask / allow / trust" });
+        }
+        await startRun(task, planPolicy, [], true);
         return json(res, 200, { ok: true, started: true });
       }
       const session = activeSession;
@@ -1128,9 +1133,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const task = String(body.task ?? "").trim();
       if (!task) return json(res, 400, { error: "task 不能为空" });
-      const policyName = String(body.policy ?? "readonly");
-      if (policyName !== "readonly" && policyName !== "allow" && policyName !== "ask") {
-        return json(res, 400, { error: "policy 只能是 readonly / ask / allow" });
+      const policyName = normalizePolicyName(String(body.policy ?? "readonly"));
+      if (!policyName) {
+        return json(res, 400, { error: "policy 只能是 readonly / ask / allow / trust" });
       }
       const cfg = loadConfig({ policy: policyName });
       const images = readIncomingImages(body.images, cfg);

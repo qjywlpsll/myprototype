@@ -27,7 +27,7 @@ import {
   WIDER_MODES,
   projectSandbox,
   escalationHintMarker,
-  resolveSandboxMode,
+  sandboxModeForPolicy,
   sandboxDenialMarker,
   validateEscalationArgs,
 } from "./sandbox.ts";
@@ -104,7 +104,7 @@ export interface AgentOptions {
    * 关掉是为了跑对照实验（"模型知道现在是几点"到底有没有用）。
    */
   runtimeContext?: boolean;
-  /** 策略名（readonly / ask / allow）—— 让模型知道什么会被拒，而不是自己试出来。 */
+  /** 策略名（readonly / ask / allow / trust）—— 让模型知道什么会被拒，而不是自己试出来。 */
   policyName?: string;
   /** IANA 时区，默认跟随进程。 */
   timeZone?: string;
@@ -162,7 +162,7 @@ export class Agent {
   private readonly llm: Llm;
   private readonly registry: ToolHost;
   private readonly runner: ToolRunner;
-  private readonly policy: Policy;
+  private policy: Policy;
   private readonly approvals: ApprovalChannel;
   private readonly emit: Emit;
   private readonly maxStepsPerTurn: number;
@@ -184,7 +184,7 @@ export class Agent {
   private readonly sandboxConfig: import("./sandbox.ts").SandboxConfig;
   /** 运行时上下文开关与参数 */
   private readonly runtimeContextEnabled: boolean;
-  private readonly policyName: string;
+  private policyName: string;
   private readonly timeZone: string;
   private readonly clock: () => Date;
   /** 上一次注入的文本（内容不变就不重复落盘） */
@@ -289,9 +289,20 @@ export class Agent {
     return this.drive();
   }
 
-  /** 本次调用的生效沙箱模式（会话日志覆盖 > 部署默认）。 */
+  /**
+   * 运行时切换策略（REPL `/policy` 用）。
+   *
+   * 名字必须和 Policy 函数一起换：`trust` 档的沙箱放开是按**当前策略名**判断的
+   * （见 `effectiveSandboxMode`），只换函数会出现"审批放行、沙箱仍拦"的半截状态。
+   */
+  setPolicy(policy: Policy, name: string): void {
+    this.policy = policy;
+    this.policyName = name;
+  }
+
+  /** 本次调用的生效沙箱模式（策略覆盖 > 会话日志覆盖 > 部署默认）。 */
   private effectiveSandboxMode(): import("./sandbox.ts").SandboxMode {
-    return resolveSandboxMode(this.session.log, this.sandboxConfig.mode);
+    return sandboxModeForPolicy(this.policyName, this.session.log, this.sandboxConfig.mode);
   }
 
   /** 构造给工具用的沙箱上下文（含升权审批；只对本次调用生效）。 */

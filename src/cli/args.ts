@@ -54,7 +54,8 @@ export function printHelp(): void {
   -p, --prompt <text>    一次性执行
       --resume <id>      继续已有会话
       --list             列出所有会话
-      --policy <name>    allow | ask | readonly（默认 ask）
+      --policy <name>    readonly | ask | allow | trust（默认 ask）
+                         trust = 完全信任：不审批、无路径围栏、本机全盘读写删改
   -m, --model <name>     覆盖模型
       --cwd <dir>        工作目录
   -y, --yes              自动批准所有审批

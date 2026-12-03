@@ -166,6 +166,7 @@ export interface Config {
   /** 上下文预算（token 估算值）。 */
   /** 上下文预算（token 估算）；对齐 DSH 的 DEFAULT_CONTEXT_WINDOW=1_000_000 / deepseek-flash 的 1_048_576 */
   contextBudget: number;
+  /** 工具策略名：readonly / ask / allow / trust（默认 ask；trust 会强制把沙箱抬到 danger-full-access） */
   policy: string;
   cwd: string;
 }

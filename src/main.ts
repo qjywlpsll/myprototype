@@ -5,6 +5,7 @@
  *   node src/main.ts                      交互式
  *   node src/main.ts -p "看看这个项目"      一次性
  *   node src/main.ts --policy readonly    只读模式
+ *   node src/main.ts --policy trust       完全信任（不审批、无路径围栏、本机全盘读写）
  *   node src/main.ts --list               列会话
  *   node src/main.ts --resume s_xxx       继续会话
  */
@@ -19,6 +20,7 @@ import { Session } from "./core/session.ts";
 import { DeepSeekLlm } from "./adapters/llm.ts";
 import { loadConfig } from "./adapters/config.ts";
 import { policyByName } from "./adapters/policy.ts";
+import { isTrustPolicy, normalizePolicyName } from "./core/policy-modes.ts";
 import { AutoApproveChannel, DenyAllChannel, StdinApprovalChannel } from "./adapters/approval.ts";
 import { StdinQuestionChannel } from "./adapters/question.ts";
 import { installProcessGuards } from "./adapters/fatal.ts";
@@ -54,9 +56,6 @@ import type { ImageMeta } from "./domain/index.ts";
 import { createLspTool } from "./tools/lsp.ts";
 import { buildPreamble } from "./core/preamble.ts";
 
-/** REPL 里改策略/模型需要绕过 readonly（运行时本来就是可写的）。 */
-type Mutable = Record<string, unknown>;
-
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
 
@@ -81,6 +80,19 @@ async function main(): Promise<void> {
   if (!fs.existsSync(cfg.cwd)) {
     stdout.write(`工作目录不存在：${cfg.cwd}\n`);
     process.exit(1);
+  }
+
+  // 策略名必须显式可识别：未知名字如果静默回落到 allow，一次拼写错误就等于"全放行"。
+  const policyName = normalizePolicyName(cfg.policy);
+  if (!policyName) {
+    stdout.write(`无效策略：${cfg.policy}（只能是 readonly / ask / allow / trust）\n`);
+    process.exit(1);
+  }
+  cfg.policy = policyName;
+
+  // 完全信任是唯一会放开沙箱的一档：启动时就把后果摆在用户眼前，而不是等他写坏东西才发现。
+  if (isTrustPolicy(cfg.policy)) {
+    stdout.write(yellow("  ⚠ policy=trust（完全信任）：不弹审批、无路径围栏，本机任意路径可读/可写/可删改\n"));
   }
 
   // ── 会话 ──
@@ -138,7 +150,7 @@ async function main(): Promise<void> {
   });
 
   const approvals =
-    args.yes || cfg.policy === "allow"
+    args.yes || cfg.policy === "allow" || isTrustPolicy(cfg.policy)
       ? new AutoApproveChannel()
       : stdin.isTTY
         ? new StdinApprovalChannel()
@@ -421,7 +433,9 @@ async function main(): Promise<void> {
         timeoutMs: cfg.workflowTimeoutMs,
       },
       confirm: async (plan) => {
-        if (args.yes || cfg.policy === "allow") return { approved: true, reason: "已授权（-y / policy=allow）" };
+        if (args.yes || cfg.policy === "allow" || isTrustPolicy(cfg.policy)) {
+          return { approved: true, reason: "已授权（-y / policy=allow / policy=trust）" };
+        }
         if (!stdin.isTTY) return { approved: false, reason: "非交互环境未授权：请加 -y 或 policy=allow" };
         return approvals.ask({
           name: "workflow",
@@ -593,10 +607,13 @@ async function main(): Promise<void> {
           return;
         case "sandbox": {
           const arg = rest.join(" ").trim();
-          const { SANDBOX_MODES, appendSessionMode, resolveSandboxMode, projectSandbox } = await import("./core/sandbox.ts");
-          const current = resolveSandboxMode(session.log, cfg.sandboxMode);
+          const { SANDBOX_MODES, appendSessionMode, sandboxModeForPolicy } = await import("./core/sandbox.ts");
+          const current = sandboxModeForPolicy(cfg.policy, session.log, cfg.sandboxMode);
           if (!arg) {
             stdout.write(dim(`  当前沙箱模式：${current}（/sandbox <read-only|workspace-write|danger-full-access> 切换）\n`));
+            if (isTrustPolicy(cfg.policy)) {
+              stdout.write(dim("  policy=trust 时沙箱恒为 danger-full-access，切换会被策略盖住\n"));
+            }
             continue;
           }
           if (!SANDBOX_MODES.includes(arg as never)) {
@@ -605,6 +622,9 @@ async function main(): Promise<void> {
           }
           appendSessionMode(session, arg as never);
           stdout.write(dim(`  沙箱模式已切到 ${arg}（写进会话日志，回放保留）\n`));
+          if (isTrustPolicy(cfg.policy)) {
+            stdout.write(yellow("  注意：当前 policy=trust，生效模式仍是 danger-full-access\n"));
+          }
           continue;
         }
         case "plan": {
@@ -685,9 +705,20 @@ async function main(): Promise<void> {
           continue;
         case "policy":
           if (rest[0]) {
-            cfg.policy = rest[0];
-            (agent as unknown as Mutable).policy = policyByName(cfg.policy, cfg.cwd);
-            stdout.write(green(`  policy → ${cfg.policy}\n`));
+            const next = normalizePolicyName(rest[0]);
+            if (!next) {
+              stdout.write(dim(`  无效策略：${rest[0]}（readonly / ask / allow / trust）\n`));
+              continue;
+            }
+            cfg.policy = next;
+            // 名字和 Policy 函数一起换：trust 档的沙箱放开按当前策略名判断（见 core/loop.ts）
+            agent.setPolicy(policyByName(next, cfg.cwd), next);
+            stdout.write(green(`  policy → ${next}\n`));
+            if (isTrustPolicy(cfg.policy)) {
+              stdout.write(yellow("  ⚠ 完全信任：沙箱已放开到 danger-full-access（本机任意路径可读写删改）\n"));
+            } else {
+              stdout.write(dim("  沙箱回到会话模式（/sandbox 查看；trust 的放开已撤销）\n"));
+            }
           } else {
             stdout.write(`  policy=${cfg.policy}\n`);
           }

@@ -1,24 +1,41 @@
 /**
  * 工具执行策略。
  *
- * 三档 + 一个路径围栏。围栏采用 **Claude 的"规则决定问不问"** 形状：
+ * 四档 + 一个路径围栏。围栏采用 **Claude 的"规则决定问不问"** 形状：
  *
  *   readonly → 越界直接拒绝
  *   ask      → 越界转成一次人工审批（并带上命中路径，好让用户按目录授权）
  *   allow    → 越界放行（用户已经明确选了全放行）
+ *   trust    → 完全信任：不挂围栏、不审批；并且由 loop 把**沙箱**抬到 danger-full-access
  *
  * 为什么不学 DSH 的"申请提权"：
  * DSH 要求模型主动带 `sandbox_permissions` + justification 重新申请，那是沙箱轮的设计；
  * 我们这一轮先把"能不能被人工授权"打通，等沙箱落地再换成模式阶梯。
+ *
+ * `trust` 与 `allow` 的差别只在沙箱：两者都不弹审批、都能碰工作区外的路径，
+ * 但 `allow` 仍受部署的沙箱模式约束（越界写要走逐次升权），`trust` 直接把沙箱放开。
  */
 
 import fs from "node:fs";
 import path from "node:path";
+import { normalizePolicyName } from "../core/policy-modes.ts";
 import type { ApprovalScope, Policy, PolicyDecision, PolicyInput } from "../domain/index.ts";
 
 export type EscapeAction = "deny" | "ask" | "allow";
 
 export const allowAll: Policy = () => ({ action: "allow", reason: "policy:allow" });
+
+/**
+ * 完全信任：所有调用直接放行，且**不挂路径围栏**。
+ *
+ * 与 `allow` 的区别在沙箱层（见 `core/sandbox.ts` 的 `sandboxModeForPolicy`）：
+ * trust 会让生效模式恒为 danger-full-access，因此写文件不再需要逐次申请升权。
+ * 这一档只由用户显式选择生效，默认仍是 `ask`。
+ */
+export const trustAll: Policy = () => ({
+  action: "allow",
+  reason: "policy:trust（完全信任：不审批、无路径围栏、本机全盘读写）",
+});
 
 export const readOnly: Policy = ({ tool }) =>
   tool?.risk === "read"
@@ -121,12 +138,14 @@ export function confinePaths(
 }
 
 export function policyByName(name: string, cwd: string): Policy {
-  switch (name.toLowerCase()) {
+  switch (normalizePolicyName(name)) {
     case "readonly":
-    case "read-only":
       return confinePaths(cwd, readOnlyNet, { onEscape: "deny" });
     case "ask":
       return confinePaths(cwd, scopeNet(askForWrites), { onEscape: "ask" });
+    case "trust":
+      // 完全信任：连围栏都不挂 —— 本机任意路径都放行（沙箱同步放开，见 core/sandbox.ts）
+      return trustAll;
     case "allow":
     default:
       return confinePaths(cwd, allowAll, { onEscape: "allow" });
