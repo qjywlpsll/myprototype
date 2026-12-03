@@ -275,6 +275,18 @@ select:focus, textarea:focus { outline: 1px solid var(--accent-dim); border-colo
 
 /* ── 对话区 ── */
 .stream-wrap { position: relative; min-height: 0; min-width: 0; }
+/* 「只加载了最近 N 轮」提示条：贴在对话区顶部，不参与滚动内容 */
+.history-note {
+  margin: 10px clamp(14px, 3.4vw, 42px) 0;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--fg-soft);
+  background: #fff8e6;
+  border: 1px solid #f0dcae;
+  border-radius: 8px;
+}
+.history-note[hidden] { display: none; }
 .stream {
   height: 100%;
   overflow-y: auto;
@@ -932,9 +944,10 @@ ul.todos li.empty { color: var(--faint); background: none; }
 }
 
 /* ── 会话整理：重命名 / 归档 ── */
-.sb-toggle-row { padding: 2px 12px 6px; }
+.sb-toggle-row { padding: 2px 12px 6px; display: flex; gap: 6px; }
 .sb-toggle {
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
   text-align: left;
   font-size: 12px;
   color: var(--dim);
@@ -946,6 +959,17 @@ ul.todos li.empty { color: var(--faint); background: none; }
 }
 .sb-toggle:hover { background: #f3f5f8; color: var(--fg-soft); }
 .sb-toggle.on { color: var(--accent-strong); border-color: var(--accent-dim); background: var(--accent-soft); }
+/* 子代理会话小节标题 */
+.sb-section {
+  padding: 10px 12px 4px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+  text-transform: uppercase;
+}
+/* 子代理会话行：缩进 + 左侧竖线，和顶层会话区分开 */
+.sb-item.sb-child { padding-left: 18px; border-left: 2px solid var(--line); margin-left: 8px; }
+.sb-item.sb-child .sb-item-title { font-size: 12px; opacity: 0.85; }
 .sb-actions { flex: none; display: flex; align-items: center; gap: 2px; opacity: 0; }
 .sb-item:hover .sb-actions, .sb-item.active .sb-actions { opacity: 1; }
 .sb-act {

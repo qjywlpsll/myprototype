@@ -131,6 +131,19 @@ export interface Config {
   planMode: boolean;
   /** 计划模式下是否硬性只读（默认 true；false = DSH 的软引导行为）。 */
   planModeStrict: boolean;
+  /**
+   * 长期记忆（L3 身份 / L2 场景 / L1 原子）。
+   *
+   * 默认 **true**：记忆是"不迷失"的基础设施，关掉它助手会退化成一次性问答。
+   * 但记忆库为空时不会有任何注入与工具副作用（空库 = 什么都不做）。
+   */
+  memory: boolean;
+  /** 记忆目录（默认 <项目根>/memory；HARNESS_MEMORY_DIR 可覆盖）。 */
+  memoryDir: string;
+  /** L3 身份画像注入上限（字符）；超出的部分不注入，避免画像无限膨胀。 */
+  memoryL3MaxChars: number;
+  /** 压缩发生时是否自动蒸馏 L1 原子记忆（候选池，待审）。默认 false，先手跑一段再开。 */
+  memoryDistillOnCompact: boolean;
   /** 沙箱模式（对齐 DSH：默认 read-only）。 */
   sandboxMode: "read-only" | "workspace-write" | "danger-full-access";
   /** 额外可写目录（workspace-write 下） */
@@ -246,6 +259,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     goalMaxRoundsPerRun: 8,
     planMode: true,
     planModeStrict: true,
+    memory: true,
+    memoryDir: "",
+    memoryL3MaxChars: 1200,
+    memoryDistillOnCompact: false,
     sandboxMode: "read-only",
     additionalWritableRoots: [],
     sandboxShell: true,
@@ -328,6 +345,14 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     ...(env.HARNESS_PLAN_STRICT !== undefined
       ? { planModeStrict: !/^(0|false|off|no)$/i.test(env.HARNESS_PLAN_STRICT.trim()) }
       : {}),
+    ...(env.HARNESS_MEMORY !== undefined
+      ? { memory: !/^(0|false|off|no)$/i.test(env.HARNESS_MEMORY.trim()) }
+      : {}),
+    ...(env.HARNESS_MEMORY_DIR ? { memoryDir: env.HARNESS_MEMORY_DIR.trim() } : {}),
+    ...(env.HARNESS_MEMORY_L3_MAX_CHARS ? { memoryL3MaxChars: Number(env.HARNESS_MEMORY_L3_MAX_CHARS) } : {}),
+    ...(env.HARNESS_MEMORY_DISTILL_ON_COMPACT !== undefined
+      ? { memoryDistillOnCompact: !/^(0|false|off|no)$/i.test(env.HARNESS_MEMORY_DISTILL_ON_COMPACT.trim()) }
+      : {}),
     ...(env.HARNESS_GOAL !== undefined
       ? { goal: !/^(0|false|off|no)$/i.test(env.HARNESS_GOAL.trim()) }
       : {}),
@@ -398,6 +423,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   }
   if (!Number.isInteger(merged.subagentReportChars) || merged.subagentReportChars < 0) {
     throw new Error(`subagentReportChars 必须是 >=0 的整数（0 = 不限），收到 ${String(merged.subagentReportChars)}`);
+  }
+  if (!Number.isInteger(merged.memoryL3MaxChars) || merged.memoryL3MaxChars < 100) {
+    throw new Error(`memoryL3MaxChars 必须是 >=100 的整数，收到 ${String(merged.memoryL3MaxChars)}`);
   }
   merged.cwd = path.resolve(merged.cwd);
   return merged;

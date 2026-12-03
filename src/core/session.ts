@@ -60,6 +60,109 @@ function keepLatestSystem(messages: Message[]): Message[] {
   return [messages[lastSystem], ...rest];
 }
 
+/** 中断修复写入的合成结果正文；projection 的兜底也用它（标记必须一致，见 question-state）。 */
+const INTERRUPTED_RESULT_TEXT =
+  "上一次运行中断，该工具调用没有产生结果（TOOL_OUTCOME_UNKNOWN）。如仍需要该信息，请重新调用。";
+
+type ToolResultBlock = Extract<Block, { type: "tool-result" }>;
+
+/** 这条 tool_result 是不是"没有真实结果"的合成兜底（中断修复写的那条）。 */
+function isSyntheticToolResult(block: ToolResultBlock): boolean {
+  return block.content.includes("TOOL_OUTCOME_UNKNOWN");
+}
+
+/**
+ * 投影层的形状兜底 ①：一次 tool_use 只能配一条 tool_result。
+ *
+ * 为什么必须有：日志里可能出现同一 callId 的多条结果 —— 典型是两个进程同时碰
+ * 一条会话时，"中断补写"的合成结果和真实结果都落了盘。原样投影出去，真实 API
+ * 会直接 400：`each tool_use must have a single result. Found multiple tool_result blocks`。
+ *
+ * 去重规则：优先保留真实结果（不带的 TOOL_OUTCOME_UNKNOWN 标记的那条）；
+ * 同类则保留靠后的那条（越晚落盘越接近最终事实）。
+ */
+function dedupeToolResults(messages: Message[]): Message[] {
+  const winner = new Map<string, { message: number; block: number; content: ToolResultBlock }>();
+  for (let mi = 0; mi < messages.length; mi++) {
+    const message = messages[mi];
+    if (message.role !== "tool") continue;
+    for (let bi = 0; bi < message.content.length; bi++) {
+      const block = message.content[bi];
+      if (block.type !== "tool-result") continue;
+      const prev = winner.get(block.toolCallId);
+      const prevSynthetic = prev !== undefined && isSyntheticToolResult(prev.content);
+      const synthetic = isSyntheticToolResult(block);
+      if (prev === undefined || prevSynthetic || !synthetic) {
+        winner.set(block.toolCallId, { message: mi, block: bi, content: block });
+      }
+    }
+  }
+
+  const out: Message[] = [];
+  for (let mi = 0; mi < messages.length; mi++) {
+    const message = messages[mi];
+    if (message.role !== "tool") {
+      out.push(message);
+      continue;
+    }
+    const kept = message.content.filter((block, bi) => {
+      if (block.type !== "tool-result") return true;
+      const w = winner.get(block.toolCallId);
+      return w !== undefined && w.message === mi && w.block === bi;
+    });
+    if (kept.length === 0) continue;
+    out.push(kept.length === message.content.length ? message : { ...message, content: kept });
+  }
+  return out;
+}
+
+/**
+ * 投影层的形状兜底 ②：把 tool_result **重新排到对应 tool_use 的后面**。
+ *
+ * 真实 API 的硬约束是：assistant 消息里的 tool_use，其 tool_result 必须出现在
+ * **紧接着的** user 消息里。但日志里可能出现"中间插了一条别的消息"的历史 ——
+ * 2026-12-03 22:07 的真实事故：后台任务完成通知（user/message source=job）在
+ * 工具执行期间被另一个闲置 agent 写进了同一条会话，正好插在 tool_use 和它的
+ * tool_result 之间。
+ *
+ * 旧实现（只在紧邻位置找结果）遇到这种历史会误判成"缺结果"并补一条合成结果，
+ * 于是同一个 callId 有了两条 tool_result → 真实 API 依然 400。现在改成：
+ *   1. 先把所有 tool_result 收起来（dedupe 之后每个 callId 只剩一条）；
+ *   2. 遍历消息，遇到带 tool_use 的 assistant 就把对应结果**紧跟其后**插回去；
+ *   3. 找不到结果的 tool_use 补一条 TOOL_OUTCOME_UNKNOWN（投影补，不写日志）；
+ *   4. 找不到 tool_use 的结果直接丢弃（API 不接受"没有调用方的 tool_result"）。
+ *
+ * 这一步只改"视图"，日志一个字节不动 —— 读路径保持无副作用。
+ */
+function pairToolResults(messages: Message[]): Message[] {
+  const results = new Map<string, Extract<Block, { type: "tool-result" }>>();
+  for (const message of messages) {
+    if (message.role !== "tool") continue;
+    for (const block of message.content) {
+      if (block.type === "tool-result" && !results.has(block.toolCallId)) results.set(block.toolCallId, block);
+    }
+  }
+
+  const out: Message[] = [];
+  for (const message of messages) {
+    if (message.role === "tool") continue; // 结果统一在 assistant 后面重新插入
+    out.push(message);
+    if (message.role !== "assistant") continue;
+    const calls = message.content.filter((b): b is Extract<Block, { type: "tool-call" }> => b.type === "tool-call");
+    if (calls.length === 0) continue;
+    for (const call of calls) {
+      const result = results.get(call.id);
+      out.push({
+        role: "tool",
+        content: result
+          ? [result]
+          : [{ type: "tool-result", toolCallId: call.id, content: INTERRUPTED_RESULT_TEXT, isError: true }],
+      });
+    }
+  }
+  return out;
+}
+
 export interface SessionMeta {
   id: string;
   model: string;
@@ -85,6 +188,8 @@ export class Session {
   private derivedNodes = 0;
   private derivedGeneration = 0;
   private readonly filePath?: string;
+  /** 本进程最后一次落盘后的文件字节数：写入前用它发现"另一个进程也写过这条会话"。 */
+  private persistedBytes = 0;
   /** 已被撤回的锚点 seq。由 anchor/retract 事件驱动，随日志重放恢复。 */
   private readonly retracted = new Set<number>();
 
@@ -128,6 +233,17 @@ export class Session {
     return s;
   }
 
+  /**
+   * 只读加载：**绝不写日志**。
+   *
+   * 这一点是安全边界，不是风格问题：Web 页面刷新（/api/sessions/history）也会走这里。
+   * 如果加载时顺手"修复中断"，那么另一个进程正在跑的会话在该进程看来永远是"中断"的
+   * （assistant 已落盘、工具还没返回），读方就会补写一条合成结果，把正常日志写坏
+   * （重复 seq、重复 tool_result，真实事故见 2026-12-03 的会话）。
+   *
+   * 需要补写的地方只有一个语义点："本进程即将继续写这条会话"
+   * （CLI --resume / Web 起新的一轮），见 repairInterruptedTail 的调用点。
+   */
   static load(id: string): Session {
     const file = path.join(SESSIONS_DIR, `${id}.jsonl`);
     if (!fs.existsSync(file)) throw new Error(`会话不存在：${id}`);
@@ -140,15 +256,12 @@ export class Session {
       const e = JSON.parse(line) as SessionEvent;
       s.loadEvent(e);
     }
-    s.repairedOnLoad = s.repairInterruptedTail();
+    s.persistedBytes = fs.statSync(file).size;
     return s;
   }
 
-  /** 加载时补了多少条结果（0 表示尾部完整）。 */
-  repairedOnLoad = 0;
-
   /**
-   * 修复中断的尾部。
+   * 修复中断的尾部（**只在即将继续写这条会话时调用**，别在加载里调）。
    *
    * 上一次运行如果停在 assistant(tool_use) 之后、结果写入之前，尾部就会缺 tool/result，
    * 下一次请求会因"tool_use 没有配对结果"直接 400。
@@ -188,7 +301,7 @@ export class Session {
         {
           callId: call.id,
           name: call.name,
-          content: "上一次运行中断，该工具调用没有产生结果（TOOL_OUTCOME_UNKNOWN）。如仍需要该信息，请重新调用。",
+          content: INTERRUPTED_RESULT_TEXT,
           isError: true,
         },
         { op: "append" },
@@ -198,7 +311,16 @@ export class Session {
     return repaired;
   }
 
-  static list(): Array<{ id: string; model: string; updatedAt: string; events: number; preview: string }> {
+  static list(): Array<{
+    id: string;
+    model: string;
+    updatedAt: string;
+    events: number;
+    preview: string;
+    /** 子代理会话带 parent/depth；顶层会话没有这两个字段。CLI `--list --all` 靠它们分组。 */
+    parent?: string;
+    depth?: number;
+  }> {
     if (!fs.existsSync(SESSIONS_DIR)) return [];
     return fs
       .readdirSync(SESSIONS_DIR)
@@ -223,6 +345,8 @@ export class Session {
             updatedAt: new Date(fs.statSync(full).mtimeMs).toISOString(),
             events: lines.length,
             preview: preview.slice(0, 60),
+            ...(meta.parent ? { parent: meta.parent } : {}),
+            ...(meta.depth !== undefined ? { depth: meta.depth } : {}),
           };
         } catch {
           return undefined;
@@ -308,6 +432,7 @@ export class Session {
     if (typeof type !== "string" || type.length === 0) {
       throw new Error(`Session.append：type 不能为空（日志只追加，写错擦不掉）`);
     }
+    this.assertSingleWriter();
     const event: SessionEvent = { seq: this.events.length, type, data };
     let shadowed: number[] = [];
 
@@ -392,11 +517,37 @@ export class Session {
     this.trackState(event);
   }
 
+  /**
+   * 写入前的单写者检查。
+   *
+   * 日志只追加，seq 由本进程内存里的长度决定。如果另一个进程也往同一个文件写过，
+   * 本进程再写就会写出重复 seq —— 之后所有"按 seq 取事件"的投影都会错位，
+   * 真实 API 还会因为重复 tool_result 直接 400（2026-12-03 的真实事故）。
+   *
+   * 代价只是一次 stat：宁可在这里报错停下，也不要产出一份坏日志。
+   */
+  private assertSingleWriter(): void {
+    if (!this.filePath) return;
+    let size: number;
+    try {
+      size = fs.statSync(this.filePath).size;
+    } catch {
+      return; // 文件还不存在：本进程是第一个写的人
+    }
+    if (size === this.persistedBytes) return;
+    throw new Error(
+      `会话 ${this.id} 的日志被另一个进程写过了（磁盘 ${size} 字节，本进程预期 ${this.persistedBytes} 字节）。` +
+        "为避免写坏日志，本次写入已拒绝。请只保留一个进程操作这条会话，重启当前进程后再继续。",
+    );
+  }
+
   private persistEvent(event: SessionEvent): void {
     if (!this.filePath) return;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-      fs.appendFileSync(this.filePath, JSON.stringify(event) + "\n", "utf8");
+      const line = JSON.stringify(event) + "\n";
+      fs.appendFileSync(this.filePath, line, "utf8");
+      this.persistedBytes += Buffer.byteLength(line, "utf8");
     } catch {
       // 落盘失败不影响主流程，但会在 trace 里被 notice 显示
     }
@@ -461,7 +612,11 @@ export class Session {
     this.derivedNodes = this._nodes.length;
     // 系统提示词更新在历史里是"再追加一条"（0.5）；视图只该看**最新那份**。
     // 旧快照留在日志里可审计，但绝不能同时进请求 —— 模型会看到互相矛盾的版本。
-    return keepLatestSystem(this.derived);
+    //
+    // 最后两道是**请求形状**的兜底（日志坏了也不能让 API 400）：
+    //   ① 同一个 callId 的多条 tool_result → 只留一条；
+    //   ② tool_result 重新排到 tool_use 后面；缺的补 TOOL_OUTCOME_UNKNOWN（不写日志）。
+    return pairToolResults(dedupeToolResults(keepLatestSystem(this.derived)));
   }
 
   deriveEventMessage(event: SessionEvent): Message | null {

@@ -13,6 +13,7 @@
 const $ = (id) => document.getElementById(id);
 
 const stream = $("stream");
+const historyNoteEl = $("historyNote");
 const runBtn = $("runBtn");
 const stopBtn = $("stopBtn");
 const composerInput = $("input");
@@ -26,6 +27,7 @@ const jumpBtn = $("swimToBottom");
 const sessionListEl = $("sessionList");
 const sessionCountEl = $("sessionCount");
 const archivedToggleEl = $("archivedToggle");
+const childrenToggleEl = $("childrenToggle");
 const planBtn = $("plan-btn");
 
 // ─────────────────────── 全局状态 ───────────────────────
@@ -40,6 +42,14 @@ let knownEpoch = 0;
 let running = false;
 let autoScroll = true;
 let replaying = false;
+/**
+ * 重放期间 DOM 先攒在这个 fragment 里，跑完一次性挂进 stream。
+ *
+ * 为什么要这样：streamAppend 每加一条就滚动到底，而读 `scrollHeight`
+ * 会**强制同步布局**。900 条历史 = 900 次全文档布局，大会话实测要卡 15 秒
+ * （LayoutDuration 14.8s）。攒成 fragment 后只在收尾布局一次。
+ */
+let replaySink = null;
 /** 正在流式输出的助手气泡（{wrap, body}） */
 let liveTextEl = null;
 /** 用户回答提问时"这句话就是答案"的提问 id */
@@ -55,6 +65,8 @@ const pendingImages = [];
 let sendInFlight = false;
 /** 侧栏当前显示的是"已归档"列表（点击标题栏的 🗄 切换） */
 let showingArchived = false;
+/** 侧栏是否展开子代理会话（🤖 切换）。子代理各有独立会话日志，默认收起避免刷屏 */
+let showingChildren = false;
 
 // ─────────────────────── 基础工具 ───────────────────────
 
@@ -160,6 +172,9 @@ function nearBottom() {
   return stream.scrollHeight - stream.scrollTop - stream.clientHeight < 90;
 }
 function scrollIfNeeded() {
+  // 重放期间不滚：此时 DOM 还没进文档（fragment），也没必要逐条强制布局。
+  // replayHistory 收尾会统一滚到底一次。
+  if (replaying) return;
   if (autoScroll) stream.scrollTop = stream.scrollHeight;
 }
 
@@ -390,7 +405,7 @@ function renderMarkdown(text) {
 
 function streamAppend(el) {
   $("welcome").classList.add("hidden");
-  stream.appendChild(el);
+  (replaySink ?? stream).appendChild(el);
   scrollIfNeeded();
   return el;
 }
@@ -839,6 +854,8 @@ function legacyAskCard(data) {
 function replayHistory(events) {
   replaying = true;
   resetTranscript();
+  // 所有节点先挂 fragment，跑完一次性入 DOM（见 replaySink 的注释）
+  replaySink = document.createDocumentFragment();
   replayTurnCount = 0;
   replayStep = 0;
   let lastGroup = null;
@@ -953,7 +970,8 @@ function replayHistory(events) {
           legacyAskCard(data);
           break;
         case "ask/answered": {
-          const card = [...stream.querySelectorAll("[data-legacy-ask]")].pop();
+          const scope = replaySink ?? stream;
+          const card = [...scope.querySelectorAll("[data-legacy-ask]")].pop();
           if (card) {
             const answer = String(data.answer ?? "").trim();
             card.querySelector(".qstate")?.replaceChildren(document.createTextNode(answer ? "已回答" : "未回答"));
@@ -973,9 +991,19 @@ function replayHistory(events) {
   } finally {
     if (lastAssistantHadCalls && lastGroup) lastGroup.el.classList.remove("open");
     collapseAllGroups(true);
+    // 一次性入 DOM：重放期间所有节点都在 fragment 上（没有逐条触发布局）
+    if (replaySink) {
+      stream.appendChild(replaySink);
+      replaySink = null;
+    }
     replaying = false;
     autoScroll = true;
+    // 直接落到底：CSS 里 scroll-behavior: smooth 会把这一下变成一段动画，
+    // 页面看起来像"没滚到底"（实测 400ms 后还差 860px）。
+    const smooth = stream.style.scrollBehavior;
+    stream.style.scrollBehavior = "auto";
     stream.scrollTop = stream.scrollHeight;
+    stream.style.scrollBehavior = smooth;
   }
 }
 
@@ -1316,10 +1344,18 @@ function setSessionLabels({ id, model, title } = {}) {
 
 function renderSessionList(data) {
   const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+  const children = Array.isArray(data?.children) ? data.children : [];
   sessionCountEl.textContent = data ? `共 ${data.total ?? sessions.length}` : "";
   if (archivedToggleEl) {
     archivedToggleEl.textContent = showingArchived ? "← 返回会话" : "🗄 已归档";
     archivedToggleEl.classList.toggle("on", showingArchived);
+  }
+  if (childrenToggleEl) {
+    const n = data?.childrenTotal ?? children.length;
+    childrenToggleEl.textContent = showingChildren ? `🤖 子代理 (${n})` : "🤖 子代理";
+    childrenToggleEl.classList.toggle("on", showingChildren);
+    // 归档视图下不展示子代理（两个过滤条件叠在一起会让人看不懂列表）
+    childrenToggleEl.style.display = showingArchived ? "none" : "";
   }
   sessionListEl.innerHTML = "";
   if (sessions.length === 0) {
@@ -1331,53 +1367,17 @@ function renderSessionList(data) {
   }
   let activeEntry = null;
   for (const item of sessions) {
-    const row = document.createElement("div");
-    row.className = "sb-item" + (item.id === activeSessionId ? " active" : "");
-    row.dataset.id = item.id;
-    row.title = `${item.id}\n${item.preview || "（无预览）"}`;
-    const main = document.createElement("div");
-    main.className = "sb-item-main";
-    const title = document.createElement("div");
-    title.className = "sb-item-title";
-    title.textContent = item.title || titleOf(item.preview);
-    const meta = document.createElement("div");
-    meta.className = "sb-item-meta";
-    meta.textContent = `${relTime(item.updatedAt)} · ${item.events} 事件`;
-    main.append(title, meta);
-
-    const actions = document.createElement("div");
-    actions.className = "sb-actions";
-
-    if (!showingArchived) {
-      const ren = document.createElement("button");
-      ren.type = "button";
-      ren.className = "sb-act sb-rename";
-      ren.dataset.rename = item.id;
-      ren.title = "重命名";
-      ren.textContent = "✎";
-      actions.appendChild(ren);
-    }
-
-    const arc = document.createElement("button");
-    arc.type = "button";
-    arc.className = "sb-act sb-archive";
-    arc.dataset.archive = item.id;
-    arc.dataset.archived = item.archived ? "1" : "";
-    arc.title = item.archived ? "取消归档" : "归档（从列表隐藏）";
-    arc.textContent = item.archived ? "↩" : "🗄";
-    actions.appendChild(arc);
-
-    const del = document.createElement("button");
-    del.type = "button";
-    del.className = "sb-del";
-    del.dataset.del = item.id;
-    del.title = "删除这个会话";
-    del.textContent = "×";
-    actions.appendChild(del);
-
-    row.append(main, actions);
+    const row = buildSessionRow(item, false);
     sessionListEl.appendChild(row);
     if (item.id === activeSessionId) activeEntry = item;
+  }
+  // 子代理会话：挂在最后，标出父会话，点击可像普通会话一样查看完整聊天记录
+  if (showingChildren && !showingArchived && children.length > 0) {
+    const sep = document.createElement("div");
+    sep.className = "sb-section";
+    sep.textContent = `子代理会话 · ${data?.childrenTotal ?? children.length}`;
+    sessionListEl.appendChild(sep);
+    for (const item of children) sessionListEl.appendChild(buildSessionRow(item, true));
   }
   if (activeEntry) {
     const preview = activeEntry.title || titleOf(activeEntry.preview);
@@ -1388,9 +1388,63 @@ function renderSessionList(data) {
   }
 }
 
+/** 造一行会话。isChild 时缩进并显示父会话 id（子代理会话用它）。 */
+function buildSessionRow(item, isChild) {
+  const row = document.createElement("div");
+  row.className = "sb-item" + (item.id === activeSessionId ? " active" : "") + (isChild ? " sb-child" : "");
+  row.dataset.id = item.id;
+  row.title = `${item.id}\n${item.parent ? "父会话：" + item.parent + "\n" : ""}${item.preview || "（无预览）"}`;
+  const main = document.createElement("div");
+  main.className = "sb-item-main";
+  const title = document.createElement("div");
+  title.className = "sb-item-title";
+  title.textContent = (isChild ? "└ " : "") + (item.title || titleOf(item.preview));
+  const meta = document.createElement("div");
+  meta.className = "sb-item-meta";
+  meta.textContent = `${relTime(item.updatedAt)} · ${item.events} 事件${isChild && item.parent ? " · d" + (item.depth ?? "?") : ""}`;
+  main.append(title, meta);
+
+  const actions = document.createElement("div");
+  actions.className = "sb-actions";
+
+  if (!showingArchived) {
+    const ren = document.createElement("button");
+    ren.type = "button";
+    ren.className = "sb-act sb-rename";
+    ren.dataset.rename = item.id;
+    ren.title = "重命名";
+    ren.textContent = "✎";
+    actions.appendChild(ren);
+  }
+
+  const arc = document.createElement("button");
+  arc.type = "button";
+  arc.className = "sb-act sb-archive";
+  arc.dataset.archive = item.id;
+  arc.dataset.archived = item.archived ? "1" : "";
+  arc.title = item.archived ? "取消归档" : "归档（从列表隐藏）";
+  arc.textContent = item.archived ? "↩" : "🗄";
+  actions.appendChild(arc);
+
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "sb-del";
+  del.dataset.del = item.id;
+  del.title = "删除这个会话";
+  del.textContent = "×";
+  actions.appendChild(del);
+
+  row.append(main, actions);
+  return row;
+}
+
 async function loadSessions() {
   try {
-    const data = await api(`/api/sessions${showingArchived ? "?archived=1" : ""}`);
+    const params = new URLSearchParams();
+    if (showingArchived) params.set("archived", "1");
+    if (showingChildren) params.set("includeChildren", "1");
+    const qs = params.toString();
+    const data = await api(`/api/sessions${qs ? "?" + qs : ""}`);
     knownEpoch = Math.max(knownEpoch, Number(data.epoch ?? 0));
     renderSessionList(data);
   } catch {
@@ -1424,6 +1478,29 @@ async function archiveSession(id, archived) {
   }
 }
 
+/**
+ * 显示"只加载了最近 N 轮"的提示条。
+ *
+ * 为什么要有它：页面看不全历史时必须**明确告诉用户**，否则他会以为更早的内容丢了。
+ * 日志一个字都没删，只是这次没发给页面 —— 这句话要写在提示里。
+ */
+function renderHistoryNote(win) {
+  if (!historyNoteEl) return;
+  if (!win || !win.truncated) {
+    historyNoteEl.hidden = true;
+    historyNoteEl.textContent = "";
+    return;
+  }
+  const kept = Number(win.keptTurns ?? 0);
+  const total = Number(win.totalTurns ?? 0);
+  historyNoteEl.hidden = false;
+  historyNoteEl.textContent =
+    `为保持流畅，这里只加载了最近 ${kept} 轮（会话共 ${total} 轮）。` +
+    `更早的内容没有删除，完整日志在 sessions/${activeSessionId || "<会话id>"}.jsonl，` +
+    `也可以用 session_read 工具读。`;
+  historyNoteEl.title = `已丢弃 ${win.droppedEvents ?? 0} 个事件的显示（原始 ${win.totalEvents ?? 0}）`;
+}
+
 async function loadHistoryFor(id, { silent = false } = {}) {
   if (!id) return null;
   replaying = true;
@@ -1435,6 +1512,7 @@ async function loadHistoryFor(id, { silent = false } = {}) {
     activeTitle = titleOf(sessionPreviewOf(data.events)) || "";
     setSessionLabels({ id: data.id, model: activeModel, title: activeTitle });
     replayHistory(data.events || []);
+    renderHistoryNote(data.window);
     showWelcome(stream.childElementCount === 0);
     return Number.isFinite(Number(data.frameSeq)) ? Number(data.frameSeq) : null;
   } catch (err) {
@@ -1462,6 +1540,7 @@ async function selectSession(id) {
     activeTitle = titleOf(sessionPreviewOf(data.events)) || "";
     setSessionLabels({ id: data.id, model: activeModel, title: activeTitle });
     replayHistory(data.events || []);
+    renderHistoryNote(data.window);
     showWelcome(stream.childElementCount === 0);
     setRunning(false);
     currentFrame = Math.max(currentFrame, Number(data.frameSeq ?? currentFrame));
@@ -2486,6 +2565,11 @@ function wireUI() {
     void loadSessions();
   });
 
+  childrenToggleEl?.addEventListener("click", () => {
+    showingChildren = !showingChildren;
+    void loadSessions();
+  });
+
   $("newSessionBtn").addEventListener("click", () => void newSession());
   $("menuBtn").addEventListener("click", () => openDrawer($("sessionbar")));
   $("sideToggle").addEventListener("click", () => openDrawer($("sidePanel")));
@@ -2529,8 +2613,57 @@ function connectEvents(since) {
 
 // ─────────────────────── 启动 ───────────────────────
 
+// ─────────────────────── 人工在场心跳 ───────────────────────
+//
+// 定时任务的 requireIdle 靠宿主判断"用户是不是离开了"。只看"上次发消息"不够：
+// 用户可能只是在读答案（页面开着、偶尔滚动），30 分钟后就被误判成离开
+// （2026-12-03 的真实事故）。所以：
+//   - 页面**可见**时每 60s 打一次心跳；
+//   - 指针/键盘/滚轮交互再补一次（15s 节流）；
+//   - 切到后台 / 最小化就停止打点 —— 这时才算真的离开。
+// 这个是跨进程的（宿主写 sessions/human-activity.json），CLI 里的活动同样算在场。
+
+let lastActivityReportAt = 0;
+
+function reportActivity(kind) {
+  void fetch("/api/activity", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ kind }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+function reportActivityThrottled() {
+  const now = Date.now();
+  if (now - lastActivityReportAt < 15_000) return;
+  lastActivityReportAt = now;
+  reportActivity("input");
+}
+
+function wireHumanPresence() {
+  const heartbeat = () => {
+    if (document.visibilityState !== "visible") return;
+    lastActivityReportAt = Date.now();
+    reportActivity("heartbeat");
+  };
+  heartbeat(); // 页面打开先打一次
+  setInterval(heartbeat, 60_000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      lastActivityReportAt = Date.now();
+      reportActivity("visible");
+    }
+  });
+  window.addEventListener("focus", reportActivityThrottled);
+  for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+    window.addEventListener(ev, reportActivityThrottled, { passive: true, capture: true });
+  }
+}
+
 async function boot() {
   wireUI();
+  wireHumanPresence();
   setSessionLabels({});
   showWelcome(true);
   autosizeComposer();

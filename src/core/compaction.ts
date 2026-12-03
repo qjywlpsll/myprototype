@@ -69,6 +69,8 @@ export interface CompactResult {
   /** 本次压了几段（锚点会把区间切成多段） */
   regions: number;
   shadowed?: number;
+  /** 被遮蔽的日志 seq 列表（按出现顺序）。记忆蒸馏靠它溯源到原文。 */
+  shadowedSeqs?: number[];
   summaryChars?: number;
   tokensBefore?: number;
   tokensAfter?: number;
@@ -142,6 +144,7 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
   let regions = 0;
   let shadowedTotal = 0;
   let summaryChars = 0;
+  const shadowedSeqs: number[] = [];
   const skipped: string[] = [];
 
   for (const run of runs) {
@@ -193,6 +196,7 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
 
     regions++;
     shadowedTotal += region.length;
+    shadowedSeqs.push(...region);
     summaryChars += text.length;
   }
 
@@ -209,6 +213,7 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
     compacted: true,
     regions,
     shadowed: shadowedTotal,
+    shadowedSeqs,
     summaryChars,
     tokensBefore,
     tokensAfter: estimateMessages(session.deriveMessages()),

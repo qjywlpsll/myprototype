@@ -93,7 +93,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 | 类别 | 工具                                                                                                   | 关键限制                                                                                                                                                                                          |
 | ---- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 文件 | `read_file` `write_file` `edit_file` `list_dir` `grep`                                       | 受 policy 路径围栏约束（`trust` 下无围栏、可碰本机任意路径）；`edit_file` 要求 `old_string` 唯一                                                                                                                                    |
+| 文件 | `read_file` `write_file` `edit_file` `multi_edit` `glob` `grep` `list_dir`               | 受 policy 路径围栏约束（`trust` 下无围栏、可碰本机任意路径）；`edit_file` 要求 `old_string` 唯一；`multi_edit` 一次多处且原子（任一处对不上则整体不写）；`glob` 按文件名/路径找文件；`grep` 支持 ignore_case / files_with_matches / count |
 | 命令 | `run_shell`                                                                                          | 持久会话（cd/变量活过调用）；**heredoc 会吞哨兵 → 超时**；超时即杀                                                                                                                         |
 | 后台 | `job_list` `job_output` `job_kill`                                                               | 独立进程，**不共享**持久 shell 的 cd/变量；日志落 `shell-output/`                                                                                                                         |
 | 联网 | `web_search` `web_fetch`                                                                           | 走 DeepSeek API；**服务端在 ~20,480 字符处就截断**（比我们的 30k 上限更小）                                                                                                                 |
@@ -180,6 +180,7 @@ danger-full-access → 放行（backend=none）
 | `...\sessions\shell-output\`     | 长命令输出 / 后台任务日志                           | **跟随 `cwd`**                        |
 | `...\sessions\subagent-output\`  | 子代理超长报告（完整版）                            | 跟随 `SESSIONS_DIR`                         |
 | `...\sessions\schedules.json`    | Host 级定时任务（Web 才创建）                       | **跟随 `cwd`**                        |
+| `...\sessions\human-activity.json` | 跨进程人工活动打点（定时任务 `require_idle` 靠它判断"人还在不在"） | 跟随 `SESSIONS_DIR`                         |
 | `...\sessions\approvals.json`    | Web"这条命令别再问"的永久批准                       | 跟随 `SESSIONS_DIR`                         |
 | `...\sessions\index.json`        | 会话整理状态（标题 / 归档），**不是**对话内容 | 跟随 `SESSIONS_DIR`                         |
 
@@ -218,6 +219,8 @@ node src/main.ts --resume s_xxxx           # 继续某个会话
 | `run_shell` 超时                    | heredoc/多行字符串吞了哨兵行；或沙箱受限模式没有后端（Windows 上要 `sandboxShell:false`）                      |
 | 会话目录太大                          | 备份后清理 `sessions\*.jsonl`；`--resume` 的会话别删                                                         |
 | 子代理报告结尾像被截断                | 先看通知里的"报告共 N 字符"：超出 `subagentReportChars`（默认 12000）的部分在 `sessions/subagent-output/` 里 |
+| LLM 400 `each tool_use must have a single result` | 投影层已会把 tool_result 重排到 tool_use 后面并去重；仍报错说明**跑的是旧进程**（重启 Web/CLI）。日志里若出现 `tool_use` 与结果之间插了 user 消息（后台任务通知），是旧版本并发写历史留下的痕迹，新代码已从源头修复 |
+| 定时任务误触发 / 该跑不跑 | `require_idle` 看的是**跨进程**人工活动：CLI 发消息、Web 页面可见时的心跳都算"人在"；页面可见时不会触发，切后台/关页面超过 `idle_after_ms` 才跑。查 `sessions\human-activity.json` 时间戳；带 `session_key` 的任务复用同一条会话（`lastSessionId` 持久化在 `schedules.json`） |
 
 ---
 

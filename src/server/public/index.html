@@ -24,6 +24,9 @@
           <button id="archivedToggle" class="sb-toggle" type="button" title="查看已归档的会话">
             🗄 已归档
           </button>
+          <button id="childrenToggle" class="sb-toggle" type="button" title="显示/隐藏子代理会话（每个子代理都有自己的完整会话日志）">
+            🤖 子代理
+          </button>
         </div>
         <div id="sessionList" class="sb-list"><div class="sb-empty">加载中…</div></div>
         <div class="sb-foot">
@@ -60,6 +63,7 @@
 
         <main class="layout">
           <section class="stream-wrap">
+            <div id="historyNote" class="history-note" hidden></div>
             <div id="stream" class="stream"></div>
 
             <div id="welcome" class="welcome">

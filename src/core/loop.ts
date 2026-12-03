@@ -126,6 +126,20 @@ export interface AgentOptions {
    * `context/preamble` 审计事件。见 `core/preamble.ts` 头注释（为什么从系统提示词挪出来）。
    */
   preamble?: () => PreambleResult;
+  /**
+   * 压缩完成后，把**被遮蔽的原文**交给它（记忆蒸馏挂在这里）。
+   *
+   * 为什么是回调而不是直接 import 蒸馏器：core 的循环不该知道"记忆"长什么样。
+   * 装配层决定要不要蒸馏、蒸到哪个目录、用什么模型。
+   *
+   * 约定：**必须是同步、快速、不抛异常**的。循环在压缩刚结束时调用它，
+   * 真正的 LLM 蒸馏由装配层自己 fire-and-forget，不能拖慢这一轮。
+   */
+  onCompacted?: (info: {
+    session: Session;
+    shadowedSeqs: number[];
+    regions: number;
+  }) => void;
   /** 父级 agent id（子代理身份段位用）。 */
   parentId?: string;
   /** 委派深度，根为 0。 */
@@ -200,6 +214,8 @@ export class Agent {
   private readonly systemPromptRegistry?: SystemPromptRegistry;
   private readonly systemPromptOverride?: string;
   private readonly parentId?: string;
+  /** 压缩完成后的回调（记忆蒸馏挂这里；装配层负责真正的异步工作） */
+  private readonly onCompacted?: (info: { session: Session; shadowedSeqs: number[]; regions: number }) => void;
   /** 上一次准入的系统提示词文本（内容不变就不重复落盘） */
   private lastSystemPromptText?: string;
   private systemPromptAdmissions = 0;
@@ -258,6 +274,7 @@ export class Agent {
     this.systemPromptRegistry = opts.systemPrompt;
     this.systemPromptOverride = opts.systemPromptOverride;
     this.parentId = opts.parentId;
+    this.onCompacted = opts.onCompacted;
     this.reqCfg = { model: opts.model, maxTokens: opts.maxTokens, temperature: opts.temperature };
     this.signal = opts.signal;
   }
@@ -287,6 +304,21 @@ export class Agent {
     this.pending.push({ text, ...(source ? { source } : {}) });
     if (this.running) return undefined;
     return this.drive();
+  }
+
+  /**
+   * 预置一条待准入消息（**不触发新一轮**）。
+   *
+   * 用途：宿主在启动一轮之前，把离线期间积压的异步通知塞进队列，由紧接着的
+   * `run()` 在第一个 preStep 一起领取。
+   *
+   * 为什么不能用 `deliver()`：agent 空闲时 deliver 会**就地开一轮**；如果宿主随后
+   * 又调 `run()`，两个 drive 会并发写同一条会话 —— 2026-12-03 22:07 的真实事故就是
+   * 旧 agent 被残留的后台任务通知唤醒，把 user 消息插进了当前运行的
+   * tool_use 与 tool_result 之间（真实 API 直接 400）。
+   */
+  preloadDelivery(text: string, source?: string): void {
+    this.pending.push({ text, ...(source ? { source } : {}) });
   }
 
   /**
@@ -1253,6 +1285,23 @@ ${escalationHintMarker("tool call")}`,
         nodeCount: this.session.nodeCount,
         protectedNodes: this.session.protectedSeqs.length,
       });
+      // 记忆蒸馏：压缩 = 信息离开视野的那一刻，把原文交给装配层沉淀成 L1。
+      // **同步回调、内部自己 fire-and-forget** —— 蒸馏要调 LLM，绝不能拖慢这一轮。
+      if (this.onCompacted && result.shadowedSeqs && result.shadowedSeqs.length > 0) {
+        try {
+          this.onCompacted({
+            session: this.session,
+            shadowedSeqs: result.shadowedSeqs,
+            regions: result.regions,
+          });
+        } catch (err) {
+          // 蒸馏失败绝不能让压缩本身变成错误
+          this.emit("notice", {
+            level: "warn",
+            message: `记忆蒸馏回调失败：${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
     } else {
       this.emit("notice", { level: "warn", message: `压缩跳过：${result.reason}` });
     }

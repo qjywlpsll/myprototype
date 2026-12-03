@@ -6,6 +6,8 @@ export interface Args {
   prompt?: string;
   resume?: string;
   list: boolean;
+  /** --all：与 --list 搭配，连子代理会话一起列出（默认只列顶层会话） */
+  all: boolean;
   policy?: string;
   model?: string;
   cwd?: string;
@@ -22,12 +24,13 @@ export interface Args {
 }
 
 export function parseArgs(argv: string[]): Args {
-  const a: Args = { list: false, yes: false, quiet: false, noShell: false, noAsk: false };
+  const a: Args = { list: false, all: false, yes: false, quiet: false, noShell: false, noAsk: false };
   for (let i = 0; i < argv.length; i++) {
     const v = argv[i];
     if (v === "-p" || v === "--prompt") a.prompt = argv[++i];
     else if (v === "--resume") a.resume = argv[++i];
     else if (v === "--list") a.list = true;
+    else if (v === "--all") a.all = true;
     else if (v === "--policy") a.policy = argv[++i];
     else if (v === "-m" || v === "--model") a.model = argv[++i];
     else if (v === "--cwd") a.cwd = argv[++i];
@@ -53,7 +56,8 @@ export function printHelp(): void {
 
   -p, --prompt <text>    一次性执行
       --resume <id>      继续已有会话
-      --list             列出所有会话
+      --list             列出所有会话（默认只列顶层会话）
+      --all              与 --list 搭配：连子代理会话一起列出
       --policy <name>    readonly | ask | allow | trust（默认 ask）
                          trust = 完全信任：不审批、无路径围栏、本机全盘读写删改
   -m, --model <name>     覆盖模型

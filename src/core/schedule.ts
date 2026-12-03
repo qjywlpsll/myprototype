@@ -46,6 +46,29 @@ export interface ScheduleTask {
   rrule: string;
   target: "this_session" | "new";
   active: boolean;
+  /**
+   * 只在"用户离开"时才触发（距最后一次人工输入超过 idleAfterMs）。
+   *
+   * 为什么需要它：定时任务默认到点就跑，但"自检盘点"这类任务在用户正聊着的时候
+   * 插进来只会打断人。所以把"要不要跑"的判定权交给宿主：空闲才跑，否则跳过本次。
+   */
+  requireIdle?: boolean;
+  /** requireIdle 的阈值（毫秒）。默认 30 分钟。 */
+  idleAfterMs?: number;
+  /**
+   * 复用固定的会话（同一个 key 永远用同一条会话）。
+   *
+   * 为什么需要它：每 30 分钟新开一条会话，一天就是 48 条，侧栏会被刷满。
+   * 自检类任务应该持续往同一条会话里追加，这样"历次盘点"是一条连贯的记录。
+   */
+  sessionKey?: string;
+  /**
+   * sessionKey 实际落到的会话 id（**持久化在任务里**）。
+   *
+   * 为什么不能只存进程内存：宿主一重启映射就丢，下一次触发又新开一条会话 ——
+   * 2026-12-03 的真实事故就是这么来的。写进 schedules.json 才能跨重启复用。
+   */
+  lastSessionId?: string;
   /** 下一次触发时间（ISO） */
   nextAt: string;
   /** 已触发次数 */

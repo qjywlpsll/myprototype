@@ -30,6 +30,8 @@ import { fileURLToPath } from "node:url";
 import { Agent } from "../core/loop.ts";
 import { Session } from "../core/session.ts";
 import { SESSIONS_DIR } from "../core/paths.ts";
+import { idleMsSince, markHumanActivity } from "../core/human-activity.ts";
+import { HISTORY_MAX_TURNS, HISTORY_MAX_EVENTS, windowSessionHistory } from "../core/history-window.ts";
 import { loadConfig } from "../adapters/config.ts";
 import type { McpAttachResult } from "../mcp/tools.ts";
 import type { LspManager } from "../lsp/manager.ts";
@@ -40,6 +42,7 @@ import { AutoApproveChannel } from "../adapters/approval.ts";
 import { WebApprovalChannel } from "./approval.ts";
 import { WebQuestionChannel } from "./question.ts";
 import { defaultRegistry } from "../tools/index.ts";
+import type { Message } from "../domain/index.ts";
 import { defaultSystemPromptRegistry } from "../core/system-prompt.ts";
 import { ToolExecutor } from "../tools/executor.ts";
 import { createAnchorTool, createRetractAnchorTool } from "../tools/anchor.ts";
@@ -56,6 +59,9 @@ import { readGoal } from "../core/goal.ts";
 import { createAskUserTool } from "../tools/ask-user.ts";
 import { createWebFetchTool, createWebSearchTool } from "../tools/web.ts";
 import { createSkillTool } from "../tools/skill.ts";
+import { createMemoryTools } from "../tools/memory.ts";
+import { buildL3Block, MEMORY_DIR } from "../core/memory.ts";
+import { distill } from "../core/memory-distill.ts";
 import { InstructionSet } from "../core/instructions.ts";
 import { discoverSkills } from "../core/skills.ts";
 import { attachMcpTools, createMcpLoaderTool, formatMcpCatalog } from "../mcp/tools.ts";
@@ -167,12 +173,58 @@ let mcp: McpAttachResult = { tools: [], clients: [], servers: [], failures: [], 
 let lastRun: RunState | undefined;
 
 /**
+ * 后台任务完成通知的待投递队列。
+ *
+ * 为什么需要"总是投给当前 agent"：job 的 onJobFinish 回调是在创建 job 的那一轮里
+ * 闭包注册的。如果它继续引用"那一轮的 agent"，而那一轮已经结束、agent 闲置，
+ * 通知会把这个**旧 agent 唤醒**；旧 agent 和当前 agent 共享同一条 Session，
+ * 于是 user 消息会被写进当前运行的 tool_use 与 tool_result 之间（真实事故
+ * 2026-12-03 22:07，真实 API 400：每个 tool_use 只能有一个 result）。
+ *
+ * 现在的规则：
+ *   - 有运行中的 agent → 投给它（running 时只会入队，等下一个 preStep 领取）；
+ *   - 没有 → 先排在这里，下一次 startRun 时用 preloadDelivery 塞进待准入队列，
+ *     由那一轮的第一个 preStep 一起领取（不会就地开一轮和宿主抢会话）。
+ */
+const queuedJobNotices: string[] = [];
+const MAX_QUEUED_JOB_NOTICES = 5;
+
+function notifyJobFinished(text: string): void {
+  if (currentRun) {
+    void currentRun.agent.deliver(text, "job");
+    return;
+  }
+  queuedJobNotices.push(text);
+  while (queuedJobNotices.length > MAX_QUEUED_JOB_NOTICES) queuedJobNotices.shift();
+}
+
+/**
  * 活动会话：`/api/run` 优先复用它（同一会话多轮追加），只有新建/切换时才变。
  * 运行结束**不**清空 —— 刷新页面要能靠它接回同一个会话。
  */
 let activeSession: Session | undefined;
 /** 会话纪元：每次新建/切换/删除活动会话 +1，前端用它丢弃过期的 reset 广播。 */
 let sessionEpoch = 0;
+
+/**
+ * 最后一次**人工活动**的时刻（毫秒，本进程）。
+ *
+ * 用途：定时任务标了 requireIdle 时，宿主据此判断"用户是不是离开了"。
+ * 只记人工动作（发消息 / 回答提问 / 手动停止 / Web 页面在场心跳），**不记**定时任务
+ * 自己触发的运行 —— 否则定时任务会把自己的运行当成"用户还活跃"，从此再也不触发（自我饿死）。
+ *
+ * 注意它是**本进程**视角：用户可能正在另一个入口（CLI / 另一个 Web 宿主）干活。
+ * 所以判定空闲时必须和 core/human-activity.ts 的跨进程打点取较新者，见 idleForMs()。
+ */
+let lastHumanInputAt = Date.now();
+/** 定时任务专用会话：sessionKey → 会话 id（本进程缓存；跨重启的真相在任务的 lastSessionId 里）。 */
+const scheduledSessions = new Map<string, string>();
+
+/** 记一次人工活动：本进程内存 + 跨进程打点。 */
+function touchHumanInput(kind: string): void {
+  lastHumanInputAt = Date.now();
+  markHumanActivity(kind);
+}
 
 let lastMeter: ReturnType<Agent["meterReport"]> | undefined;
 let lastBreakdown: ReturnType<Agent["contextBreakdown"]> | undefined;
@@ -342,8 +394,8 @@ function withAnnotation(s: SessionSummary, a: SessionAnnotation | undefined): Se
 
 function listSessionSummaries(
   limit = SESSION_LIST_LIMIT,
-  opts: { archived?: boolean } = {},
-): { sessions: SessionSummary[]; total: number } {
+  opts: { archived?: boolean; includeChildren?: boolean } = {},
+): { sessions: SessionSummary[]; total: number; children: SessionSummary[]; childrenTotal: number } {
   const full = Date.now() - sessionIndexAt > SESSION_INDEX_TTL_MS;
   // 运行中不做全量扫盘：那是几百毫秒的同步 IO，会把正在流的事件卡住
   refreshSessionIndex(full && currentRun === undefined);
@@ -357,7 +409,17 @@ function listSessionSummaries(
     const active = sessionIndex.get(activeSession.id)?.summary;
     if (active) sessions.unshift(withAnnotation(active, readAnnotations()[active.id]));
   }
-  return { sessions, total: roots.length };
+  // 子代理会话：默认不返回（侧栏只列顶层），带 includeChildren 时才给，避免白扫一遍
+  let children: SessionSummary[] = [];
+  if (opts.includeChildren) {
+    const ann = readAnnotations();
+    children = [...sessionIndex.values()]
+      .map((entry) => withAnnotation(entry.summary, ann[entry.summary.id]))
+      .filter((s) => Boolean(s.parent) || Boolean(s.depth && s.depth > 0))
+      .filter((s) => s.archived !== true)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+  return { sessions, total: roots.length, children, childrenTotal: children.length };
 }
 
 /** 运行期间/结束后手动盖一条索引：不用为了刷新侧栏去扫盘。 */
@@ -451,6 +513,9 @@ async function startRun(
   // 只有宿主（定时任务）明确要求换会话时才强制新建。
   const fresh = forceNewSession || activeSession === undefined;
   const session = fresh ? Session.create({ model: cfg.model, cwd: cfg.cwd }) : activeSession!;
+  // 中断修复只在"这一步真的要往日志里写"时做。Session.load（/history、/select）只读，
+  // 否则另一个进程正在跑的会话会被误判成"中断"，读方补写合成结果 → 日志出现重复 seq。
+  const repaired = fresh ? 0 : session.repairInterruptedTail();
   if (fresh) sessionEpoch++;
   activeSession = session;
   touchSessionIndex(session, fresh ? task : undefined);
@@ -467,6 +532,9 @@ async function startRun(
     fresh,
     epoch: sessionEpoch,
   });
+  if (repaired > 0) {
+    emit("notice", { level: "warn", message: `上次运行中断，已补 ${repaired} 条缺失的工具结果` });
+  }
 
   // 项目规则 + 技能目录（每次运行重新发现：改文件下一步就生效）
   const instructions = cfg.instructions ? new InstructionSet({ cwd: cfg.cwd, maxChars: cfg.instructionsMaxChars }) : undefined;
@@ -474,11 +542,17 @@ async function startRun(
   const mcpCatalogs = mcp.pendingLoaders.map((loader) =>
     formatMcpCatalog(loader.serverName, loader.infos, loader.catalogDescriptionMaxLength),
   );
+  // 长期记忆：**只有 L3 常驻上下文**，L2/L1 按需检索（见 core/memory.ts 头注释）
+  const memoryDir = cfg.memoryDir ? path.resolve(cfg.cwd, cfg.memoryDir) : MEMORY_DIR;
+  const memorySource = {
+    render: (): string => buildL3Block({ dir: memoryDir, maxChars: cfg.memoryL3MaxChars })?.text ?? "",
+  };
   const preamble = () =>
     buildPreamble({
       ...(instructions ? { instructions } : {}),
       skills: skillSet.skills,
       mcpCatalogs,
+      ...(cfg.memory ? { memory: memorySource } : {}),
     });
   for (const problem of skillSet.problems) {
     broadcast({ type: "notice", level: "warn", message: `技能被跳过：${problem.path} —— ${problem.reason}` });
@@ -491,13 +565,16 @@ async function startRun(
 
   // 持久目标：每次运行一个新的"续行武装"表（进程本地；新运行默认不武装）
   const goalRuntime = new GoalRuntime();
-  /** 后台任务完成通知的投递口（agent 建好后赋值；只通知根 agent 的 job）。 */
-  let jobNotify: ((text: string) => void) | undefined;
   const baseTools = (s: Session) => {
     const reg = defaultRegistry({
       shell: true,
       ...((s.meta.depth ?? 0) === 0
-        ? { onJobFinish: (job: Parameters<typeof formatJobNotification>[0], tail: string) => jobNotify?.(formatJobNotification(job, tail)) }
+        ? {
+            // 完成通知**不绑定当前这一轮的 agent**：统一投给"通知到达时正在跑的 agent"，
+            // 见 notifyJobFinished 的注释（旧 agent 被唤醒会写坏会话）。
+            onJobFinish: (job: Parameters<typeof formatJobNotification>[0], tail: string) =>
+              notifyJobFinished(formatJobNotification(job, tail)),
+          }
         : {}),
       shellPersistent: cfg.shellPersistent,
       shellJobs: cfg.shellJobs,
@@ -520,6 +597,32 @@ async function startRun(
       }
     }
     if (skillSet.skills.length > 0) reg.add(createSkillTool({ skills: skillSet.skills, emit }));
+    // 记忆工具：只要开了记忆就注册（空库时它们自己会说"还没有沉淀"）
+    if (cfg.memory) {
+      for (const tool of createMemoryTools({ dir: memoryDir })) reg.add(tool);
+    }
+    /**
+     * 联网工具：**必须放在 baseTools 里，不能只加给根 agent。**
+     *
+     * 曾经的 bug：这两个工具只注册到根注册表，而子代理是用 `baseTools(session)` 装配的，
+     * 于是子代理**永远拿不到联网能力** —— 表现为"让它去调研，它只会一遍遍 list_dir"。
+     * 同时 `ask_user` 也别只给根 agent：子代理需要拍板时同样该能问。
+     *
+     * 注意 `session: s`：每个子代理的 `web_fetch` 要检查**它自己**对话里出现过哪些 URL。
+     */
+    if (cfg.webSearch || cfg.webFetch) {
+      const web = {
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        session: s,
+        emit,
+        fetchMaxChars: cfg.webFetchMaxChars,
+        searchMaxUses: cfg.webSearchMaxUses,
+      };
+      if (cfg.webSearch) reg.add(createWebSearchTool(web));
+      if (cfg.webFetch) reg.add(createWebFetchTool(web));
+    }
     for (const tool of mcp.tools) reg.add(tool);
     for (const loader of mcp.pendingLoaders) {
       reg.add(
@@ -609,6 +712,41 @@ async function startRun(
     }),
     systemPrompt: defaultSystemPromptRegistry({ images: cfg.attachments, browser: cfg.browserUse.enabled }),
     preamble,
+    // 记忆蒸馏：压缩把原文遮起来的那一刻，顺手蒸馏成 L1 候选（异步，不拖慢这一轮）
+    ...(cfg.memory && cfg.memoryDistillOnCompact
+      ? {
+          onCompacted: (info: { session: Session; shadowedSeqs: number[]; regions: number }) => {
+            const distillMessages: Message[] = [];
+            for (const seq of info.shadowedSeqs) {
+              const event = info.session.log[seq];
+              if (!event) continue;
+              const m = info.session.deriveEventMessage(event);
+              if (m) distillMessages.push(m);
+            }
+            if (distillMessages.length === 0) return;
+            void distill({
+              messages: distillMessages,
+              sourceSeqs: [
+                {
+                  session: info.session.id,
+                  start: info.shadowedSeqs[0],
+                  end: info.shadowedSeqs[info.shadowedSeqs.length - 1],
+                },
+              ],
+              llm,
+              model: cfg.model,
+              dir: memoryDir,
+              emit,
+            }).catch((err: unknown) => {
+              broadcast({
+                type: "notice",
+                level: "warn",
+                message: `记忆蒸馏失败（不影响对话）：${err instanceof Error ? err.message : String(err)}`,
+              });
+            });
+          },
+        }
+      : {}),
     runner: new ToolExecutor(registry, {
       maxParallelToolCalls: cfg.maxParallelToolCalls,
       emit,
@@ -637,9 +775,6 @@ async function startRun(
     policyName,
   });
 
-  jobNotify = (text) => {
-    void agent.deliver(text, "job");
-  };
   registry.add(createSubagentTool(hub, agent, "subagent"));
   registry.add(createSubagentTool(hub, agent, "subagent_fork"));
   registry.add(createSendMessageTool(hub));
@@ -647,21 +782,11 @@ async function startRun(
   // 答案以结构化 JSON 进工具结果，状态由日志投影折叠（不再落审计事件）
   if (webQuestions) {
     registry.add(createAskUserTool({ channel: webQuestions, emit, waitMs: cfg.askUserWaitMs }));
-  // 联网：web_search 只花 token（服务端搜索），web_fetch 走 Fetch API（按次计费）
-  if (cfg.webSearch || cfg.webFetch) {
-    const web = {
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      session,
-      emit,
-      fetchMaxChars: cfg.webFetchMaxChars,
-      searchMaxUses: cfg.webSearchMaxUses,
-    };
-    if (cfg.webSearch) registry.add(createWebSearchTool(web));
-    if (cfg.webFetch) registry.add(createWebFetchTool(web));
   }
-  }
+  // 联网工具已经在 baseTools 里注册过了（见那里的注释：子代理也要能联网）。
+  // 这里**不能再注册一次** —— ToolRegistry.add 遇到重名会直接抛，启动即崩。
+  // 顺带修掉一个旧 bug：这两行原来被错误地嵌在 `if (webQuestions)` 块里，
+  // 于是没有提问通道的场景（例如某些非交互装配）连 web_search 都没有。
   registry.add(
     createWorkflowTool({
       hub,
@@ -691,6 +816,11 @@ async function startRun(
   };
   currentRun = run;
   lastRun = run;
+  // 离线期间积压的后台任务通知：预置进本轮待准入队列（由第一个 preStep 一起领取）。
+  // 不能直接 deliver —— agent 还没开始 run，deliver 会就地开一轮，和下面启动的这轮抢会话。
+  for (const text of queuedJobNotices.splice(0, queuedJobNotices.length)) {
+    agent.preloadDelivery(text, "job");
+  }
 
   // 后台跑，不阻塞 HTTP 响应
   void (async () => {
@@ -761,21 +891,77 @@ async function readBody(req: http.IncomingMessage): Promise<Record<string, unkno
 const scheduleStore = new ScheduleStore(path.join(loadConfig().cwd, "sessions", "schedules.json"));
 
 /** 到期投递：this_session 优先投给正在跑的 agent，否则新开一轮（readonly 安全默认）。 */
-async function deliverScheduledTask(task: { prompt: string; target: string; id: string }): Promise<void> {
+async function deliverScheduledTask(task: {
+  prompt: string;
+  target: string;
+  id: string;
+  sessionKey?: string;
+  /** sessionKey 上次落到的会话（持久化在任务里；本进程缓存只是加速） */
+  lastSessionId?: string;
+}): Promise<void> {
   if (task.target === "this_session" && currentRun) {
     await currentRun.agent.deliver(task.prompt, "schedule");
     return;
   }
   if (currentRun) throw new Error("已有运行在进行，定时任务排队等下一轮（本次不标记 fired）");
+
+  // 带 sessionKey 的任务：固定追加到同一条会话。
+  //
+  // 关键：映射必须**持久化在任务上**（lastSessionId），不能只放进程内存 ——
+  // 宿主一重启内存映射就丢，下一次触发又新开一条会话（2026-12-03 的真实事故）。
+  if (task.sessionKey) {
+    const existingId = task.lastSessionId ?? scheduledSessions.get(task.sessionKey);
+    if (existingId) {
+      try {
+        const existing = Session.load(existingId);
+        activeSession = existing;
+        sessionEpoch++;
+        await startRun(task.prompt, "readonly", [], false, "schedule", false);
+        scheduledSessions.set(task.sessionKey, existing.id);
+        if (task.lastSessionId !== existing.id) {
+          try {
+            scheduleStore.update(task.id, { lastSessionId: existing.id });
+          } catch {
+            /* 任务可能刚被删除；下次触发会重新记录 */
+          }
+        }
+        return;
+      } catch {
+        // 会话文件被删了：退回新开一条，并清掉映射（下面会重新记录）
+        scheduledSessions.delete(task.sessionKey);
+      }
+    }
+  }
   // 定时任务不是"用户正在聊的那条会话"：target 不是 this_session 时另起一个会话，
   // 免得把计划任务的内容追加进用户自己的对话历史里。
-  await startRun(task.prompt, "readonly", [], false, "schedule", task.target !== "this_session");
+  const started = await startRun(task.prompt, "readonly", [], false, "schedule", task.target !== "this_session");
+  if (task.sessionKey) {
+    scheduledSessions.set(task.sessionKey, started.sessionId);
+    try {
+      scheduleStore.update(task.id, { lastSessionId: started.sessionId });
+    } catch {
+      /* 任务可能刚被删除；本进程缓存仍在 */
+    }
+  }
+}
+
+/**
+ * 距最后一次人工活动的毫秒数（调度循环判空闲用）。
+ *
+ * 必须同时看**本进程**和**跨进程打点**：用户可能正用 CLI，而 Web 宿主只知道自己
+ * 这边的最后输入 —— 2026-12-03 21:18 就是这样把"用户还在 CLI 里干活"误判成
+ * "已离开 30 分钟"，触发了空档自检并新开一条会话。
+ */
+function idleForMs(): number {
+  return idleMsSince(lastHumanInputAt);
 }
 
 /** 宿主调度循环：每 20s 检查一次到期任务。 */
 setInterval(() => {
   void tickSchedules(scheduleStore, deliverScheduledTask, {
     emit: (type, data) => broadcast({ type, ...data }),
+    // 空闲判定：requireIdle 的任务只在用户离开后才跑
+    idleForMs,
   }).catch((err) => {
     broadcast({
       type: "notice",
@@ -813,6 +999,8 @@ const server = http.createServer(async (req, res) => {
     const sinceRaw = url.searchParams.get("since");
     const since = sinceRaw !== null && sinceRaw.trim() !== "" ? Number(sinceRaw) : undefined;
     res.write(`data: ${JSON.stringify({ type: "hello", frameSeq })}\n\n`);
+    // 页面打开 = 人在：刷新空闲计时（此后由页面可见心跳持续刷新）
+    touchHumanInput("web:open");
     // 只补 since 之后的新帧：前端已经用 /api/sessions/history 重建了落盘历史，
     // 整段回放会重复；而完全不回放又会在"取历史 → 建连接"之间丢事件。
     for (const frame of history) {
@@ -878,13 +1066,34 @@ const server = http.createServer(async (req, res) => {
 
   // ─────────────────────── 会话路由 ───────────────────────
 
-  // 列表：只列顶层会话（子代理会话在 sessions/ 里但不上侧栏），按更新时间倒序
+  // 人工在场打点：页面可见时定时上报（见 public/app.js）。
+  // 定时任务的 requireIdle 靠它判断"用户是不是真的离开了"：只刷新空闲计时，
+  // 不改变任何会话状态；请求体里的 kind 只用于审计（heartbeat / input / visible / focus）。
+  if (route === "/api/activity" && req.method === "POST") {
+    let kind = "presence";
+    try {
+      const body = await readBody(req);
+      if (typeof body.kind === "string" && body.kind.trim()) kind = body.kind.trim().slice(0, 32);
+    } catch {
+      /* body 无效也按心跳处理：它只刷新空闲计时 */
+    }
+    touchHumanInput(`web:${kind}`);
+    return json(res, 200, { ok: true, idleMs: idleForMs() });
+  }
+
+  // 列表：默认只列顶层会话（子代理会话在 sessions/ 里但不上侧栏），按更新时间倒序
+  // includeChildren=1 时额外返回 children（子代理会话），供"展开子代理"用
   if (route === "/api/sessions" && req.method === "GET") {
     const archived = url.searchParams.get("archived") === "1";
-    const { sessions, total } = listSessionSummaries(undefined, { archived });
+    const includeChildren = url.searchParams.get("includeChildren") === "1";
+    const { sessions, total, children, childrenTotal } = listSessionSummaries(undefined, {
+      archived,
+      includeChildren,
+    });
     return json(res, 200, {
       sessions,
       total,
+      ...(includeChildren ? { children, childrenTotal } : {}),
       activeSessionId: activeSession?.id ?? null,
       running: currentRun !== undefined,
       epoch: sessionEpoch,
@@ -901,9 +1110,25 @@ const server = http.createServer(async (req, res) => {
     try {
       // 活动会话直接用内存里这份（刚跑完的日志还在，不用再读盘）
       const session = activeSession && activeSession.id === target ? activeSession : Session.load(target);
+      // 只把"最近 15 轮"发给页面：日志本身不裁剪（真源必须完整），
+      // 裁的是这次传输。会话变长后前端逐事件渲染会卡死，见 core/history-window.ts。
+      const window = windowSessionHistory(session.log, {
+        maxTurns: Number(url.searchParams.get("turns") ?? HISTORY_MAX_TURNS) || HISTORY_MAX_TURNS,
+        maxEvents: HISTORY_MAX_EVENTS,
+      });
       return json(res, 200, {
         id: session.id,
-        events: session.log,
+        events: window.events,
+        // 前端据此显示"仅显示最近 N 轮"提示条 + 完整日志的位置
+        window: {
+          truncated: window.truncated,
+          totalTurns: window.totalTurns,
+          keptTurns: window.keptTurns,
+          totalEvents: window.totalEvents,
+          droppedEvents: window.droppedEvents,
+          firstSeq: window.firstSeq,
+          ...(window.reason ? { reason: window.reason } : {}),
+        },
         frameSeq,
         epoch: sessionEpoch,
         session: { id: session.id, model: session.meta.model, createdAt: session.meta.createdAt },
@@ -996,7 +1221,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, {
           ok: true,
           id,
-          events: activeSession.log,
+          events: windowSessionHistory(activeSession.log, { maxTurns: HISTORY_MAX_TURNS, maxEvents: HISTORY_MAX_EVENTS }).events,
           epoch: sessionEpoch,
           frameSeq,
           ...(nonce ? { nonce } : {}),
@@ -1009,10 +1234,24 @@ const server = http.createServer(async (req, res) => {
       touchSessionIndex(session);
       history.length = 0;
       broadcast({ type: "reset", reason: "select", epoch: sessionEpoch, activeSessionId: id, ...(nonce ? { nonce } : {}) });
+      // 切会话同样只用最近窗口：大会话整份发过去会把页面卡死（见 core/history-window.ts）
+      const selectedWindow = windowSessionHistory(session.log, {
+        maxTurns: HISTORY_MAX_TURNS,
+        maxEvents: HISTORY_MAX_EVENTS,
+      });
       return json(res, 200, {
         ok: true,
         id,
-        events: session.log,
+        events: selectedWindow.events,
+        window: {
+          truncated: selectedWindow.truncated,
+          totalTurns: selectedWindow.totalTurns,
+          keptTurns: selectedWindow.keptTurns,
+          totalEvents: selectedWindow.totalEvents,
+          droppedEvents: selectedWindow.droppedEvents,
+          firstSeq: selectedWindow.firstSeq,
+          ...(selectedWindow.reason ? { reason: selectedWindow.reason } : {}),
+        },
         epoch: sessionEpoch,
         frameSeq,
         session: { id: session.id, model: session.meta.model, createdAt: session.meta.createdAt },
@@ -1133,6 +1372,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const task = String(body.task ?? "").trim();
       if (!task) return json(res, 400, { error: "task 不能为空" });
+      // 人工发起：刷新空闲计时（定时任务的 requireIdle 靠它判断"用户回来了"）
+      touchHumanInput("web:run");
       const policyName = normalizePolicyName(String(body.policy ?? "readonly"));
       if (!policyName) {
         return json(res, 400, { error: "policy 只能是 readonly / ask / allow / trust" });
@@ -1160,6 +1401,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const text = String(body.task ?? "").trim();
       if (!text) return json(res, 400, { error: "task 不能为空" });
+      touchHumanInput("web:steer");
       if (!currentRun) return json(res, 409, { error: "当前没有运行中的任务；请用 /api/run 直接开始" });
       // 有提问在**前台**等回答时，用户的话应该结束这次提问，而不是排进下一步。
       // 工具还在 await，steering 要等本步结束才被领取 —— 说"已补充"是骗人的。
@@ -1187,6 +1429,7 @@ const server = http.createServer(async (req, res) => {
       const id = String(body.id ?? "");
       const approved = body.approved === true;
       const remember = body.remember === true;
+      touchHumanInput("web:approve");
       const channel = currentRun?.approvals;
       if (!channel) return json(res, 409, { error: "当前没有等待审批的运行" });
       const outcome = channel.settle(id, { approved, reason: approved ? "用户批准" : "用户拒绝" }, remember);
@@ -1210,6 +1453,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readBody(req);
       const callId = String(body.callId ?? body.id ?? "");
+      touchHumanInput("web:answer");
       const run = currentRun ?? lastRun;
       if (!run?.questions) return json(res, 409, { error: "当前没有可回答的提问" });
 
@@ -1254,6 +1498,7 @@ const server = http.createServer(async (req, res) => {
 
   // 取消
   if (route === "/api/stop" && req.method === "POST") {
+    touchHumanInput("web:stop");
     if (!currentRun) return json(res, 200, { ok: true, note: "当前没有运行" });
     currentRun.approvals?.denyAll("用户在 Web 界面点了停止");
     currentRun.questions?.cancelAll("用户在 Web 界面点了停止，没有回答这个问题");

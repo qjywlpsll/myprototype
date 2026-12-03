@@ -29,7 +29,13 @@ import type { Tool, ToolContext, ToolOutcome } from "../domain/index.ts";
 const MAX_READ_BYTES = 400_000;
 const MAX_LINES = 2000;
 const MAX_LIST = 300;
-const MAX_GREP = 80;
+/** grep / glob 的默认输出条数与硬上限（超了要模型自己收窄范围，而不是把输出刷爆） */
+const MAX_GREP_DEFAULT = 80;
+const MAX_GREP_LIMIT = 400;
+const MAX_GLOB_DEFAULT = 100;
+const MAX_GLOB_LIMIT = 400;
+/** 搜索/遍历时最多看多少个文件（防止在巨型目录里扫到天荒地老） */
+const MAX_SCAN_FILES = 50_000;
 
 const IGNORE_DIRS = new Set([
   "node_modules", ".git", "dist", "build", ".next", ".venv", "venv",
@@ -318,9 +324,146 @@ export const listDirTool: Tool = {
   },
 };
 
+/**
+ * 把 glob 编译成正则。支持 `**` / `*` / `?` / `{a,b}`。
+ *
+ * 不含 `/` 的模式按**文件名**匹配（写 `*.ts` 时通常就是这个意思）；
+ * 含 `/` 的模式按**相对路径**匹配（例如 `src/` 开头的多级模式，配合 `**`）。
+ */
+function compileGlob(glob: string): { re: RegExp; basenameOnly: boolean } {
+  const normalized = glob.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  const basenameOnly = !normalized.includes("/");
+  return { re: new RegExp(`^${globBody(normalized)}$`), basenameOnly };
+}
+
+function globBody(pattern: string): string {
+  let out = "";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        i += 2;
+        if (pattern[i] === "/") {
+          i++;
+          out += "(?:.*/)?";
+        } else {
+          out += ".*";
+        }
+      } else {
+        i++;
+        out += "[^/]*";
+      }
+      continue;
+    }
+    if (ch === "?") {
+      i++;
+      out += "[^/]";
+      continue;
+    }
+    if (ch === "{") {
+      const end = findClosingBrace(pattern, i);
+      if (end === -1) {
+        out += "\\{";
+        i++;
+        continue;
+      }
+      out += `(?:${splitAlternatives(pattern.slice(i + 1, end)).map(globBody).join("|")})`;
+      i = end + 1;
+      continue;
+    }
+    if ("\\^$+.()|[]".includes(ch)) {
+      out += `\\${ch}`;
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function findClosingBrace(pattern: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < pattern.length; i++) {
+    if (pattern[i] === "{") depth++;
+    else if (pattern[i] === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitAlternatives(inner: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  return parts;
+}
+
+/** 读文件用于搜索；明显二进制/超大/无权限返回 undefined（跳过）。 */
+function readSearchableText(file: string): string | undefined {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    return undefined;
+  }
+  if (!st.isFile() || st.size > 1_500_000) return undefined;
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(file);
+  } catch {
+    return undefined;
+  }
+  const n = Math.min(buf.length, 2048);
+  for (let i = 0; i < n; i++) if (buf[i] === 0) return undefined;
+  return buf.toString("utf8");
+}
+
+/** 递归遍历文件（跳过 node_modules/.git 等），返回实际遍历到的文件数。 */
+function walkFiles(root: string, visit: (full: string) => void): number {
+  let visited = 0;
+  const walk = (dir: string): void => {
+    if (visited >= MAX_SCAN_FILES) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (visited >= MAX_SCAN_FILES) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!IGNORE_DIRS.has(entry.name)) walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      visited++;
+      visit(full);
+    }
+  };
+  walk(root);
+  return visited;
+}
+
 export const grepTool: Tool = {
   name: "grep",
-  description: "按正则搜索文件内容，返回 文件:行号: 内容。用于在大项目里定位，比逐个读文件快得多。",
+  description:
+    "按正则搜索文件内容，返回 文件:行号: 内容；大项目里定位代码的首选。" +
+    "支持 ignore_case；output_mode=content|files_with_matches|count；include 做文件名/路径过滤；head_limit 控制输出条数。",
   risk: "read",
   // 只读工具可以并发：它们不改任何状态，彼此没有顺序依赖
   isConcurrencySafe: () => true,
@@ -329,81 +472,251 @@ export const grepTool: Tool = {
     // 显式严格：未知参数直接报错，而不是让工具静默回落到默认值
     additionalProperties: false,
     properties: {
-      pattern: { type: "string", description: "正则表达式" },
-      path: { type: "string", description: "搜索根目录，默认工作目录" },
-      include: { type: "string", description: "文件名 glob，如 *.ts 或 *.{js,jsx}" },
+      pattern: { type: "string", description: "正则表达式（JS 语法）" },
+      path: { type: "string", description: "搜索根目录或单个文件，默认工作目录" },
+      include: { type: "string", description: "文件名/路径 glob，如 *.ts、*.{js,jsx}；含 / 时按相对路径匹配" },
+      ignore_case: { type: "boolean", description: "忽略大小写，默认 false" },
+      output_mode: {
+        type: "string",
+        enum: ["content", "files_with_matches", "count"],
+        description: "content=匹配行（默认）/ files_with_matches=只列命中的文件 / count=每个文件的命中行数",
+      },
+      head_limit: { type: "integer", description: `最多输出多少条（默认 ${MAX_GREP_DEFAULT}，上限 ${MAX_GREP_LIMIT}）` },
     },
     required: ["pattern"],
   },
   async run(input, ctx): Promise<ToolOutcome> {
+    const rawPattern = String(input.pattern ?? "");
+    if (!rawPattern) return { content: "错误：pattern 不能为空。", isError: true };
     const root = resolveIn(ctx.cwd, input.path as string | undefined);
-    if (!fs.existsSync(root)) return { content: `错误：路径不存在 —— ${root}`, isError: true };
-
+    let rootIsFile = false;
+    try {
+      rootIsFile = fs.statSync(root).isFile();
+    } catch {
+      return { content: `错误：路径不存在 —— ${root}`, isError: true };
+    }
     let re: RegExp;
     try {
-      re = new RegExp(String(input.pattern), "m");
+      re = new RegExp(rawPattern, input.ignore_case === true ? "im" : "m");
     } catch (err) {
       return { content: `错误：正则非法 —— ${(err as Error).message}`, isError: true };
     }
-    const includeRe = input.include ? globToRegExp(String(input.include)) : undefined;
-    const out: string[] = [];
-    let scanned = 0;
+    const mode =
+      input.output_mode === "files_with_matches" ? "files" : input.output_mode === "count" ? "count" : "content";
+    const limit = Math.min(
+      MAX_GREP_LIMIT,
+      Math.max(1, Number(input.head_limit ?? MAX_GREP_DEFAULT) || MAX_GREP_DEFAULT),
+    );
+    const includeMatcher = input.include ? compileGlob(String(input.include)) : undefined;
+    const includeMatch = (rel: string, name: string): boolean =>
+      includeMatcher === undefined ? true : includeMatcher.re.test(includeMatcher.basenameOnly ? name : rel);
 
-    const walk = (dir: string) => {
-      if (out.length >= MAX_GREP) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
+    const hits: string[] = [];
+    const fileHits: string[] = [];
+    const countHits: string[] = [];
+    let scannedFiles = 0;
+    let matchLines = 0;
+    let matchedFiles = 0;
+    let stoppedEarly = false;
+
+    const searchFile = (full: string): void => {
+      if (mode === "content" && hits.length >= limit) {
+        stoppedEarly = true;
         return;
       }
-      for (const e of entries) {
-        if (out.length >= MAX_GREP) return;
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) {
-          if (!IGNORE_DIRS.has(e.name)) walk(full);
-          continue;
-        }
-        if (!e.isFile()) continue;
-        if (includeRe && !includeRe.test(e.name)) continue;
-        let size = 0;
-        try {
-          size = fs.statSync(full).size;
-        } catch {
-          continue;
-        }
-        if (size > 1_500_000) continue;
-        scanned++;
-        let text: string;
-        try {
-          text = fs.readFileSync(full, "utf8");
-        } catch {
-          continue;
-        }
-        const lines = text.split(/\r?\n/);
-        for (let i = 0; i < lines.length && out.length < MAX_GREP; i++) {
-          if (re.test(lines[i])) {
-            out.push(`${path.relative(ctx.cwd, full)}:${i + 1}: ${lines[i].trim().slice(0, 240)}`);
-          }
+      scannedFiles++;
+      const rel = path.relative(ctx.cwd, full).split(path.sep).join("/");
+      if (!includeMatch(rel, path.basename(full))) return;
+      const text = readSearchableText(full);
+      if (text === undefined) return;
+      const lines = text.split(/\r?\n/);
+      let fileMatches = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (!re.test(lines[i])) continue;
+        fileMatches++;
+        matchLines++;
+        if (mode === "content" && hits.length < limit) {
+          hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 240)}`);
         }
       }
+      if (fileMatches === 0) return;
+      matchedFiles++;
+      if (mode === "files" && fileHits.length < limit) fileHits.push(rel);
+      if (mode === "count" && countHits.length < limit) countHits.push(`${rel}: ${fileMatches}`);
     };
-    walk(root);
 
-    if (out.length === 0) return { content: `未匹配到 "${input.pattern}"（扫描 ${scanned} 个文件）` };
-    return { content: out.join("\n") + (out.length >= MAX_GREP ? `\n…已达上限 ${MAX_GREP} 条` : "") };
+    if (rootIsFile) searchFile(root);
+    else walkFiles(root, searchFile);
+
+    if (mode === "content") {
+      if (hits.length === 0) return { content: `未匹配到 "${rawPattern}"（扫描 ${scannedFiles} 个文件）` };
+      const more = stoppedEarly
+        ? `\n…匹配过多，只显示前 ${hits.length} 行；请收窄 pattern/include 或调大 head_limit`
+        : matchLines > hits.length
+          ? `\n…共 ${matchLines} 行匹配，只显示前 ${hits.length} 行`
+          : "";
+      return { content: hits.join("\n") + more };
+    }
+    if (mode === "files") {
+      if (fileHits.length === 0) return { content: `未匹配到 "${rawPattern}"（扫描 ${scannedFiles} 个文件）` };
+      const more = matchedFiles > fileHits.length ? `\n…共 ${matchedFiles} 个文件匹配，只显示前 ${fileHits.length} 个` : "";
+      return { content: fileHits.join("\n") + more };
+    }
+    if (countHits.length === 0) return { content: `未匹配到 "${rawPattern}"（扫描 ${scannedFiles} 个文件）` };
+    return { content: `共 ${matchLines} 行 / ${matchedFiles} 个文件\n${countHits.join("\n")}` };
   },
 };
 
-function globToRegExp(glob: string): RegExp {
-  let body = "";
-  for (const ch of glob) {
-    if (ch === "*") body += "[^/]*";
-    else if (ch === "?") body += "[^/]";
-    else if (ch === "{") body += "(";
-    else if (ch === "}") body += ")";
-    else if (ch === ",") body += "|";
-    else body += ch.replace(/[.+^$[\]\\()]/g, "\\$&");
-  }
-  return new RegExp(`^${body}$`);
-}
+export const globTool: Tool = {
+  name: "glob",
+  description:
+    "按 glob 模式查找文件（如 **/*.ts、src/**/*.md、*.json），返回相对路径与大小，按最近修改排序。" +
+    "找文件优先用它：比 list_dir 递归精确、比 grep 快。不含 / 的模式按文件名匹配。",
+  risk: "read",
+  // 只读工具可以并发：它们不改任何状态，彼此没有顺序依赖
+  isConcurrencySafe: () => true,
+  inputSchema: {
+    type: "object",
+    // 显式严格：未知参数直接报错，而不是让工具静默回落到默认值
+    additionalProperties: false,
+    properties: {
+      pattern: { type: "string", description: "glob 模式，支持 ** / * / ? / {a,b}" },
+      path: { type: "string", description: "搜索根目录，默认工作目录" },
+      limit: { type: "integer", description: `最多返回多少条（默认 ${MAX_GLOB_DEFAULT}，上限 ${MAX_GLOB_LIMIT}）` },
+    },
+    required: ["pattern"],
+  },
+  async run(input, ctx): Promise<ToolOutcome> {
+    const rawPattern = String(input.pattern ?? "").trim();
+    if (!rawPattern) return { content: "错误：pattern 不能为空。", isError: true };
+    const root = resolveIn(ctx.cwd, input.path as string | undefined);
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(root);
+    } catch {
+      return { content: `错误：路径不存在 —— ${root}`, isError: true };
+    }
+    if (!st.isDirectory()) return { content: `错误：${root} 不是目录（glob 需要一个搜索根目录）。`, isError: true };
+
+    let matcher: ReturnType<typeof compileGlob>;
+    try {
+      matcher = compileGlob(rawPattern);
+    } catch (err) {
+      return { content: `错误：glob 模式非法 —— ${(err as Error).message}`, isError: true };
+    }
+    const limit = Math.min(
+      MAX_GLOB_LIMIT,
+      Math.max(1, Number(input.limit ?? MAX_GLOB_DEFAULT) || MAX_GLOB_DEFAULT),
+    );
+    const matches: Array<{ rel: string; size: number; mtimeMs: number }> = [];
+    const scanned = walkFiles(root, (full) => {
+      if (matches.length >= limit * 50) return; // 命中太多时不再收集（结果反正只显示前 limit 条）
+      const rel = path.relative(root, full).split(path.sep).join("/");
+      if (!matcher.re.test(matcher.basenameOnly ? path.basename(full) : rel)) return;
+      let size = 0;
+      let mtimeMs = 0;
+      try {
+        const s = fs.statSync(full);
+        size = s.size;
+        mtimeMs = s.mtimeMs;
+      } catch {
+        /* ignore */
+      }
+      matches.push({ rel, size, mtimeMs });
+    });
+
+    if (matches.length === 0) {
+      return { content: `未匹配到 "${rawPattern}"（在 ${root} 下扫描了 ${scanned} 个文件）` };
+    }
+    matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const kept = matches.slice(0, limit);
+    const body = kept.map((m) => `${m.rel}  ${fmtSize(m.size)}`).join("\n");
+    const more = matches.length > kept.length ? `\n…共 ${matches.length} 个匹配，已显示前 ${kept.length} 个（调大 limit 或收窄 pattern）` : "";
+    return { content: `# ${root}\n${body}${more}` };
+  },
+};
+
+export const multiEditTool: Tool = {
+  name: "multi_edit",
+  description:
+    "对同一个文件做多处精确替换：读一次、写一次，按顺序应用。" +
+    "任何一处 old_string 找不到、或不唯一（且没开 replace_all）→ 整体失败、文件不改。" +
+    "同一文件要改多处时用它，比多次 edit_file 省 token，也不会改到一半。",
+  risk: "write",
+  sandboxAware: true,
+  inputSchema: {
+    type: "object",
+    // 显式严格：未知参数直接报错，而不是让工具静默回落到默认值
+    additionalProperties: false,
+    properties: {
+      path: { type: "string", description: "文件路径" },
+      edits: {
+        type: "array",
+        description: "按顺序应用的替换列表（至少 1 项）",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            old_string: { type: "string", description: "要被替换的原文，需唯一（replace_all=true 时除外）" },
+            new_string: { type: "string", description: "替换后的内容" },
+            replace_all: { type: "boolean", description: "是否替换全部出现，默认 false" },
+          },
+          required: ["old_string", "new_string"],
+        },
+      },
+      sandbox_permissions: {
+        type: "string",
+        enum: ["workspace-write", "danger-full-access"],
+        description: "仅当沙箱拒绝时填；必须与 justification 成对",
+      },
+      justification: { type: "string", description: "为什么需要升权（一句话）" },
+    },
+    required: ["path", "edits"],
+  },
+  async run(input, ctx): Promise<ToolOutcome> {
+    const abs = resolveIn(ctx.cwd, input.path as string);
+    const edits = input.edits;
+    if (!Array.isArray(edits) || edits.length === 0) {
+      return { content: "错误：edits 必须是非空数组。", isError: true };
+    }
+    if (!fs.existsSync(abs)) return { content: `错误：文件不存在 —— ${abs}`, isError: true };
+    const gate = await sandboxWriteGate(abs, input as Record<string, unknown>, ctx);
+    if (gate) return gate;
+    if (fs.statSync(abs).isDirectory()) return { content: `错误：${abs} 是目录。`, isError: true };
+
+    const original = fs.readFileSync(abs, "utf8");
+    let text = original;
+    for (let i = 0; i < edits.length; i++) {
+      const edit = edits[i] as Record<string, unknown>;
+      const oldS = String(edit.old_string ?? "");
+      const newS = String(edit.new_string ?? "");
+      if (oldS === "") return { content: `错误：第 ${i + 1} 处 old_string 为空。`, isError: true };
+      const count = text.split(oldS).length - 1;
+      if (count === 0) {
+        return {
+          content: `错误：第 ${i + 1} 处 old_string 找不到（前面的替换可能已改变上下文）。请先 read_file 确认原文。文件未改动。`,
+          isError: true,
+        };
+      }
+      if (count > 1 && edit.replace_all !== true) {
+        return {
+          content: `错误：第 ${i + 1} 处 old_string 出现 ${count} 次、不唯一。请扩大上下文使其唯一，或传 replace_all=true。文件未改动。`,
+          isError: true,
+        };
+      }
+      if (edit.replace_all === true) {
+        text = text.split(oldS).join(newS);
+      } else {
+        const at = text.indexOf(oldS);
+        text = text.slice(0, at) + newS + text.slice(at + oldS.length);
+      }
+    }
+    try {
+      fs.writeFileSync(abs, text, "utf8");
+    } catch (err) {
+      return { content: `错误：写入失败 —— ${(err as Error).message}`, isError: true };
+    }
+    const delta = text.length - original.length;
+    return { content: `已修改 ${abs}（${edits.length} 处替换，${delta >= 0 ? "+" : ""}${delta} 字符）` };
+  },
+};

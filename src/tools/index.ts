@@ -1,7 +1,7 @@
 /** 工具注册表 + 执行器。执行器的唯一硬规则：永不 throw，错误变成结果。 */
 
 import type { Block, Tool, ToolContext, ToolHost, ToolOutcome, ToolRunner } from "../domain/index.ts";
-import { editFileTool, grepTool, listDirTool, readFileTool, writeFileTool } from "./fs.ts";
+import { editFileTool, globTool, grepTool, listDirTool, multiEditTool, readFileTool, writeFileTool } from "./fs.ts";
 import { createShellTool, shellTool } from "./shell.ts";
 import { createJobTools } from "./jobs.ts";
 import { createSessionTools } from "./session.ts";
@@ -162,7 +162,7 @@ export interface DefaultRegistryOptions {
 
 export function defaultRegistry(opts: DefaultRegistryOptions = {}): ToolRegistry {
   const reg = new ToolRegistry();
-  reg.add(listDirTool).add(readFileTool).add(grepTool).add(writeFileTool).add(editFileTool);
+  reg.add(listDirTool).add(readFileTool).add(grepTool).add(globTool).add(writeFileTool).add(editFileTool).add(multiEditTool);
   if (opts.shell !== false) {
     const cwd = opts.cwd ?? process.cwd();
     // 后台任务：每个 agent 一份（子代理的命令不该混进父代理的任务表）

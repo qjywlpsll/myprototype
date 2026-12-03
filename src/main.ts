@@ -42,6 +42,10 @@ import { appendPlanMode, readPlanMode } from "./core/plan-mode.ts";
 import { createAskUserTool } from "./tools/ask-user.ts";
 import { createWebFetchTool, createWebSearchTool } from "./tools/web.ts";
 import { createSkillTool } from "./tools/skill.ts";
+import { createMemoryTools } from "./tools/memory.ts";
+import { buildL3Block, MEMORY_DIR } from "./core/memory.ts";
+import { distill } from "./core/memory-distill.ts";
+import type { Message } from "./domain/index.ts";
 import { InstructionSet } from "./core/instructions.ts";
 import { discoverSkills } from "./core/skills.ts";
 import { attachMcpTools, createMcpLoaderTool, formatMcpCatalog } from "./mcp/tools.ts";
@@ -55,18 +59,32 @@ import { setAttachmentStore } from "./tools/fs.ts";
 import type { ImageMeta } from "./domain/index.ts";
 import { createLspTool } from "./tools/lsp.ts";
 import { buildPreamble } from "./core/preamble.ts";
+import { markHumanActivity } from "./core/human-activity.ts";
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
+  // CLI 启动本身就是人工在场：告诉后台的 Web 宿主"别把我当成离开了"。
+  // 这是跨进程打点（sessions/human-activity.json），定时任务的 requireIdle 会读它。
+  markHumanActivity("cli:start");
 
   if (args.list) {
-    const rows = Session.list();
+    const all = Session.list();
+    // 默认只列顶层会话（和 Web 侧栏保持一致）；--all 连子代理会话一起列出来
+    const rows = args.all ? all : all.filter((r) => !r.parent && !(r.depth && r.depth > 0));
     if (rows.length === 0) {
       stdout.write(dim("还没有会话。\n"));
       return;
     }
+    if (!args.all) {
+      const hidden = all.length - rows.length;
+      if (hidden > 0) stdout.write(dim(`（已隐藏 ${hidden} 个子代理会话，用 --list --all 查看）\n`));
+    }
     for (const r of rows) {
-      stdout.write(`${cyan(r.id)}  ${dim(r.updatedAt)}  ${dim(r.events + " 事件")}  ${r.preview}\n`);
+      // 子代理会话缩进 + 标出父会话，这样一眼能看出它是谁生的
+      const isChild = Boolean(r.parent) || Boolean(r.depth && r.depth > 0);
+      const indent = isChild ? "  └ " : "";
+      const origin = isChild ? dim(` [${r.parent ?? "?"} d${r.depth ?? "?"}]`) : "";
+      stdout.write(`${indent}${cyan(r.id)}  ${dim(r.updatedAt)}  ${dim(r.events + " 事件")}${origin}  ${r.preview}\n`);
     }
     return;
   }
@@ -102,8 +120,10 @@ async function main(): Promise<void> {
     session = Session.load(args.resume);
     resumed = true;
     if (session.meta.model && !args.model) cfg.model = session.meta.model;
-    if (session.repairedOnLoad > 0) {
-      stdout.write(dim(`  上次运行中断，已补 ${session.repairedOnLoad} 条缺失的工具结果\n`));
+    // 中断修复只在"本进程要接着写这条会话"时做：Session.load 本身只读、无副作用。
+    const repaired = session.repairInterruptedTail();
+    if (repaired > 0) {
+      stdout.write(dim(`  上次运行中断，已补 ${repaired} 条缺失的工具结果\n`));
     }
   } else {
     session = Session.create({ model: cfg.model, cwd: cfg.cwd });
@@ -178,6 +198,17 @@ async function main(): Promise<void> {
     stdout.write(dim(`  技能被跳过：${problem.path} —— ${problem.reason}\n`));
   }
 
+  // 长期记忆（L3 身份 / L2 场景 / L1 原子）。
+  // **只有 L3 常驻上下文**；L2/L1 一律按需检索 —— 常驻越多越容易撑爆窗口。
+  // 记忆库为空时这里什么都不注入（不产生空壳段落）。
+  const memoryDir = cfg.memoryDir ? path.resolve(cfg.cwd, cfg.memoryDir) : MEMORY_DIR;
+  const memorySource = {
+    render: (): string => {
+      const block = buildL3Block({ dir: memoryDir, maxChars: cfg.memoryL3MaxChars });
+      return block?.text ?? "";
+    },
+  };
+
   // MCP：连外部服务器，把它们的工具注册进同一个表。
   // **一个服务器挂了不影响别的** —— 失败打印出来继续跑。
   // 浏览器（1.6）：对齐 DSH —— 不自己实现，展开成一条 Playwright MCP 的服务器配置。
@@ -216,6 +247,8 @@ async function main(): Promise<void> {
       ...(instructions ? { instructions } : {}),
       skills: skillSet.skills,
       mcpCatalogs,
+      // L3 身份画像：每步现算（内部按 mtime 缓存），记忆库空时不产生任何块
+      ...(cfg.memory ? { memory: memorySource } : {}),
     });
 
   // 持久目标（goal）：进程级"续行武装"表 —— 新进程默认不武装（重启后不自动复活工作）。
@@ -264,6 +297,32 @@ async function main(): Promise<void> {
     }
     // 没有技能就不注册工具（能力=工具存在）
     if (skillSet.skills.length > 0) reg.add(createSkillTool({ skills: skillSet.skills, emit: trace.emit }));
+    // 记忆工具：只要开了记忆就注册（空库时它们自己会说"还没有沉淀"，不需要预先判断）
+    if (cfg.memory) {
+      for (const tool of createMemoryTools({ dir: memoryDir })) reg.add(tool);
+    }
+    /**
+     * 联网工具：**必须放在 baseTools 里，不能只加给根 agent。**
+     *
+     * 曾经的 bug：这两个工具只注册到根注册表，而子代理是用 `baseTools(session)` 装配的，
+     * 于是子代理**永远拿不到联网能力** —— 表现为"让它去调研，它只会一遍遍 list_dir"。
+     *
+     * 注意 `session: s`：每个子代理的 `web_fetch` 要检查**它自己**对话里出现过哪些 URL，
+     * 而不是继承根会话的 URL 集合（否则子代理能抓一堆它自己没见过的链接）。
+     */
+    if (cfg.webSearch || cfg.webFetch) {
+      const web = {
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        session: s,
+        emit: trace.emit,
+        fetchMaxChars: cfg.webFetchMaxChars,
+        searchMaxUses: cfg.webSearchMaxUses,
+      };
+      if (cfg.webSearch) reg.add(createWebSearchTool(web));
+      if (cfg.webFetch) reg.add(createWebFetchTool(web));
+    }
     // 外部工具（MCP）：和本地工具在同一个注册表里，循环看不出区别
     for (const tool of mcp.tools) reg.add(tool);
     // 语义诊断（LSP）：有配置才出现（能力=工具存在）
@@ -341,21 +400,8 @@ async function main(): Promise<void> {
   // CLI 是阻塞式：人就在终端前，所以前台窗口传 0（一直等）。
   // 答案以结构化 JSON 进工具结果，问题状态由日志投影折叠（不落审计事件）。
   if (questions) registry.add(createAskUserTool({ channel: questions, emit: trace.emit, waitMs: 0 }));
-  // 联网：搜索借一次辅助请求跑服务端搜索（只花 token），抓取走 Fetch API（按次计费）。
-  // web_fetch 需要会话：它要检查"这个 URL 在对话里出现过没有"。
-  if (cfg.webSearch || cfg.webFetch) {
-    const web = {
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      session,
-      emit: trace.emit,
-      fetchMaxChars: cfg.webFetchMaxChars,
-      searchMaxUses: cfg.webSearchMaxUses,
-    };
-    if (cfg.webSearch) registry.add(createWebSearchTool(web));
-    if (cfg.webFetch) registry.add(createWebFetchTool(web));
-  }
+  // 联网工具已经在 baseTools 里注册过了（见那里的注释：子代理也要能联网）。
+  // 这里**不能再注册一次** —— ToolRegistry.add 遇到重名会直接抛，启动即崩。
 
   const agent = new Agent({
     id: "lead",
@@ -374,6 +420,34 @@ async function main(): Promise<void> {
     systemPrompt: defaultSystemPromptRegistry({ images: cfg.attachments, browser: cfg.browserUse.enabled }),
     preamble,
     ...(systemPromptOverride ? { systemPromptOverride } : {}),
+    // 记忆蒸馏：压缩把原文遮起来的那一刻，顺手蒸馏成 L1 候选（异步，不拖慢这一轮）
+    ...(cfg.memory && cfg.memoryDistillOnCompact
+      ? {
+          onCompacted: (info: { session: Session; shadowedSeqs: number[]; regions: number }) => {
+            const messages: Message[] = [];
+            for (const seq of info.shadowedSeqs) {
+              const event = info.session.log[seq];
+              if (!event) continue;
+              const m = info.session.deriveEventMessage(event);
+              if (m) messages.push(m);
+            }
+            if (messages.length === 0) return;
+            const start = info.shadowedSeqs[0];
+            const end = info.shadowedSeqs[info.shadowedSeqs.length - 1];
+            // fire-and-forget：蒸馏失败只是少记几条，绝不影响对话
+            void distill({
+              messages,
+              sourceSeqs: [{ session: info.session.id, start, end }],
+              llm,
+              model: cfg.model,
+              dir: memoryDir,
+              emit: trace.emit,
+            }).catch((err: unknown) => {
+              stdout.write(dim(`  记忆蒸馏失败（不影响对话）：${err instanceof Error ? err.message : String(err)}\n`));
+            });
+          },
+        }
+      : {}),
     runner: new ToolExecutor(registry, {
       maxParallelToolCalls: cfg.maxParallelToolCalls,
       emit: trace.emit,
@@ -510,6 +584,8 @@ async function main(): Promise<void> {
 
   // 初始化图片：--image 一次性读入（CLI 一次性/REPL 首条）
   const run = async (input: string) => {
+    // 人工发起的一轮：刷新跨进程活动打点（后台 Web 宿主的 requireIdle 靠它判断在场）
+    markHumanActivity("cli:run");
     // 每次运行一个独立的取消控制器：Ctrl+C 中止当前这一轮（workflow 也会被一并取消）
     const controller = new AbortController();
     activeController = controller;

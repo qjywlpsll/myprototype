@@ -180,6 +180,10 @@ export const SECTION_ORDERS = {
   HARNESS_IDENTITY: -1000,
   PRESET_GUIDANCE: -900,
   DELEGATION: -890,
+  /** 记忆（L3 身份画像 + 检索纪律）：紧跟委派说明，早于所有工具说明 */
+  MEMORY: -880,
+  /** 编码流程（搜 → 读 → 改 → 验）：只对有写文件工具的角色出现 */
+  CODING_WORKFLOW: 1090,
   TOOL_ANCHOR: 1400,
   /** shell 工具：会话是持久的，用法和一次性命令不一样 */
   TOOL_SHELL: 1500,
@@ -263,6 +267,29 @@ export function defaultSystemPromptRegistry(capabilities: DefaultPromptCapabilit
       id: "identity",
       order: SECTION_ORDERS.HARNESS_IDENTITY,
       render: (ctx) => (ctx.agent.depth > 0 ? CHILD_IDENTITY(ctx) : IDENTITY),
+    })
+    // 编码流程：只在真的能改文件时出现（只读角色 / 销售角色不需要它）。
+    // 这一段是"全套写代码工具"的使用说明书 —— 工具再多，模型不知道先搜再读、改完要验，
+    // 写代码质量还是上不去（用户的真实反馈）。
+    .add({
+      id: "coding-workflow",
+      order: SECTION_ORDERS.CODING_WORKFLOW,
+      render: (ctx) => {
+        const names = new Set(ctx.tools.map((t) => t.name));
+        if (!names.has("edit_file") && !names.has("write_file")) return "";
+        const locate =
+          names.has("glob") || names.has("grep")
+            ? "定位：先用 glob 找文件、grep 找内容，再 read_file 读相关片段。不要凭印象猜路径，也不要一上来整目录读。"
+            : "定位：先 read_file / list_dir 确认现状，不要凭印象猜。";
+        const verify = names.has("run_shell")
+          ? "验证：改完用 run_shell 跑一次能跑的验证（类型检查 / 测试 / 复现命令）；失败就按错误信息改，别猜。"
+          : "验证：改完重新读关键片段 / 用搜索确认没有漏改。";
+        return `编码流程（默认照这个走）：
+- ${locate}
+- 修改：edit_file 做**最小 diff**（old_string 带足上下文保证唯一）；同一个文件多处改动用 multi_edit 一次做完（原子：任何一处对不上就整体不写）。只有新建文件或整体重写才用 write_file。
+- ${verify}
+- 收尾：说明改了哪些文件、怎么验证的、还有什么没做。`;
+      },
     })
     // 图片能力：只在部署真的启用附件时才该出现，但这里拿不到部署信息 ——
     // 所以写成"如果消息里有图片/工具返回了图片"的条件式说明，不承诺能力存在。

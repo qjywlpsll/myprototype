@@ -52,6 +52,14 @@ export interface PreambleSources {
   skills?: ReadonlyArray<{ name: string; description: string }>;
   /** 按需加载的 MCP 服务器目录（已经是渲染好的块） */
   mcpCatalogs?: readonly string[];
+  /**
+   * L3 身份画像（团队 / 团队+角色）。
+   *
+   * `render()` 每步调用、内部按文件 mtime 缓存 —— 和 instructions 同一个形状。
+   * 为什么让它是函数而不是字符串：记忆在会话中途可能被 memory_write_l3 改掉，
+   * 固定字符串会让整个进程停留在旧画像上。
+   */
+  memory?: { render(): string };
 }
 
 export interface PreambleResult {
@@ -78,6 +86,9 @@ export function buildPreamble(sources: PreambleSources): PreambleResult {
   const blocks: string[] = [];
   const rules = sources.instructions?.render() ?? "";
   if (rules.trim()) blocks.push(rules.trim());
+  // L3 身份画像：**排在最前**（规则之后），因为"我是谁"要先于"能干什么"被看到
+  const memory = sources.memory?.render() ?? "";
+  if (memory.trim()) blocks.push(`## 我的身份与当前阶段（长期记忆 L3）\n\n${memory.trim()}`);
   const skills = formatSkillsIndex(sources.skills ?? []);
   if (skills.trim()) blocks.push(skills.trim());
   for (const catalog of sources.mcpCatalogs ?? []) {
