@@ -29,6 +29,7 @@ const sessionCountEl = $("sessionCount");
 const archivedToggleEl = $("archivedToggle");
 const childrenToggleEl = $("childrenToggle");
 const planBtn = $("plan-btn");
+const compactBtn = $("compactBtn");
 
 // ─────────────────────── 全局状态 ───────────────────────
 
@@ -2071,9 +2072,11 @@ function render(e) {
 
     case "compaction":
       sysline(
-        `⟲ 压缩 遮蔽 ${esc(String(e.shadowed ?? "?"))} 个节点 <span class="dim">≈${esc(String(e.tokensBefore ?? "?"))} → ≈${esc(String(e.tokensAfter ?? "?"))} tok</span>`,
+        `${e.manual ? "⟲ 手动压缩" : "⟲ 压缩"} 遮蔽 ${esc(String(e.shadowed ?? "?"))} 个节点 <span class="dim">≈${esc(String(e.tokensBefore ?? "?"))} → ≈${esc(String(e.tokensAfter ?? "?"))} tok</span>`,
         "warn",
       );
+      // 手动压缩会改 surface/计量：立刻刷新侧栏（日志/surface/投影 + 上下文条）
+      if (e.manual) void refreshState();
       return;
 
     case "anchor/hint":
@@ -2198,6 +2201,7 @@ function setRunning(value) {
   syncRunBtn();
   stopBtn.disabled = !value;
   statusDot.className = "dot" + (value ? " running" : "");
+  if (compactBtn) compactBtn.disabled = value;
 }
 
 function syncRunBtn() {
@@ -2270,7 +2274,52 @@ function applyState(s) {
     setSessionLabels({});
   }
   if (!sendInFlight) setRunning(s.running === true);
+  // 按钮只按"是否在跑"禁用；没有活动会话时也让用户点 —— 点了给明确提示（toast），
+  // 比灰着一个按钮让人猜"为什么点不了"好。
+  if (compactBtn) compactBtn.disabled = running;
   $("ctxBadge").textContent = s.sessionMeta?.id ? "已载入" : "—";
+}
+
+// ─────────────────────── 手动压缩 ───────────────────────
+//
+// 和自动压缩是同一套机制：服务端让模型把旧消息摘要成检查点（compaction/summary），
+// 再加一条带 replace 的 user/message 把旧节点从 surface 遮蔽。**日志只追加不删**，
+// 所以这里只发请求、提示结果；侧栏的 日志/surface/投影 数字由 /api/state 轮询刷新，
+// 能直接看到"日志不变、surface/投影变短"。
+
+async function compactNowUI() {
+  if (running) {
+    toast("运行中不能压缩：等这一轮结束或先停止", "warn");
+    return;
+  }
+  if (!activeSessionId) {
+    toast("当前没有活动会话：先在左侧选一个会话", "warn");
+    return;
+  }
+  const label = compactBtn ? compactBtn.textContent : "";
+  if (compactBtn) {
+    compactBtn.disabled = true;
+    compactBtn.textContent = "压缩中…";
+  }
+  try {
+    const r = await postJson("/api/compact", {});
+    if (r.compacted) {
+      toast(
+        `已压缩：遮蔽 ${r.shadowed} 个节点，日志 ${r.logLength} 条不变，` +
+          `surface ${r.nodesBefore}→${r.nodesAfter}，≈${r.tokensBefore}→≈${r.tokensAfter} tok`,
+      );
+    } else {
+      toast(`压缩跳过：${r.reason || "没有可压缩的区间"}`, "warn");
+    }
+    void refreshState();
+  } catch (err) {
+    toast(`压缩失败：${err.message}`, "error");
+  } finally {
+    if (compactBtn) {
+      compactBtn.textContent = label;
+      compactBtn.disabled = running;
+    }
+  }
 }
 
 async function refreshState() {
@@ -2486,6 +2535,8 @@ function wireUI() {
     planBtn.classList.toggle("active", planArmed);
     sysline(planArmed ? "📝 下一次发送将以计划模式开始（只读调研）" : "📝 已取消计划模式标记", "dim");
   });
+
+  compactBtn?.addEventListener("click", () => void compactNowUI());
 
   const attachBtn = $("attach-btn");
   const attachInput = $("attach-input");

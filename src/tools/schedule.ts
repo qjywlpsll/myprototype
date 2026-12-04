@@ -57,7 +57,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): Tool[] {
     description:
       "创建一个 Host 级定时任务：每个触发时点把 prompt 作为普通消息投递到目标会话。" +
       "rrule 必须含两行：DTSTART:YYYYMMDDTHHMMSS[Z] 和 RRULE:FREQ=DAILY|WEEKLY;...（支持 INTERVAL/BYHOUR/BYMINUTE/COUNT/UNTIL）。" +
-      "target: this_session（当前会话，没在跑就新开一轮）/ new（新开一条会话；带 session_key 时固定复用该 key 的会话）。" +
+      "target: this_session（追加到用户最后一次人工使用的会话，不另建会话）/ new（另开一条会话；带 session_key 时固定复用该 key 的会话）。" +
       "只有 Web 宿主进程会真正触发（CLI 一次性运行不注册这些工具）。",
     risk: "write", // 改变 host 状态
     isConcurrencySafe: () => false,
@@ -68,8 +68,11 @@ export function createScheduleTools(options: ScheduleToolsOptions): Tool[] {
 - 用户说"每天/每周/过一会儿提醒我/巡检"时才用 schedule_create；一次性临时任务不要建定时任务。
 - rrule 两行示例：\`DTSTART:20261129T220000Z\` + \`RRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0\`；只支持 DAILY/WEEKLY（含 INTERVAL/COUNT/UNTIL），其它字段会被明确拒绝。
 - 到期会把 prompt 作为**普通用户消息**投递到目标会话（不是邮件/推送）；任务持久化在宿主，重启后仍在。
+- target 怎么选：
+  - \`this_session\`（默认）：追加到**用户最后一次人工使用的会话**（发消息/切会话都会记到 sessions/last-active-session.json，宿主重启后也能找回）；没有可找回的会话才新开一轮。适合"空档自检/巡检"这类要写回用户对话的任务。
+  - \`new\`：另开一条独立会话；配合 session_key 固定复用同一条（否则每次新开一条，侧栏会被刷满）。适合静默后台任务。
 - require_idle=true 表示"用户不在才跑"：宿主看的是**跨进程**的最后人工活动（CLI 里发消息、Web 页面在场心跳都算），不是只算本进程；用户开着页面/另一个入口在干活时会跳过，且不推进 nextAt。
-- 想让多次触发追加到**同一条会话**，必须给 session_key；宿主会把落到的会话 id 持久化到任务里，重启后也复用（否则每次新开一条会话，侧栏会被刷满）。
+- session_key 只对 target=new 有意义；target=this_session 不需要它。
 - 用前先问清楚：标题、要做什么、什么时候做、投递到哪；不要建"每天看一眼然后什么都不做"的空任务。`,
     },
     inputSchema: {
@@ -79,7 +82,12 @@ export function createScheduleTools(options: ScheduleToolsOptions): Tool[] {
         title: { type: "string", description: "任务名（≤120 字符，动作+对象）" },
         prompt: { type: "string", description: "每个触发时点投递的完整指令" },
         rrule: { type: "string", description: "DTSTART 行 + RRULE 行（\\n 分隔）" },
-        target: { type: "string", enum: [...TARGETS], description: "投递目标（默认 this_session）" },
+        target: {
+          type: "string",
+          enum: [...TARGETS],
+          description:
+            "投递目标（默认 this_session）：this_session=追加到你最后使用的会话；new=另开一条会话（可用 session_key 固定复用）",
+        },
         require_idle: {
           type: "boolean",
           description: "true = 只在用户离开（超过 idle_after_ms 没有人工输入）且没有任务在跑时才触发；否则跳过本次",
@@ -87,7 +95,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): Tool[] {
         idle_after_ms: { type: "integer", description: "require_idle 的空闲阈值（毫秒，默认 1800000 = 30 分钟）" },
         session_key: {
           type: "string",
-          description: "复用固定会话的 key：同一个 key 永远追加到同一条会话，不会每次新开（避免一天刷出几十条会话）",
+          description: "只对 target=new 有意义：同一个 key 固定复用同一条会话，不会每次新开（避免一天刷出几十条会话）",
         },
       },
       required: ["title", "prompt", "rrule"],

@@ -60,6 +60,26 @@ import type { ImageMeta } from "./domain/index.ts";
 import { createLspTool } from "./tools/lsp.ts";
 import { buildPreamble } from "./core/preamble.ts";
 import { markHumanActivity } from "./core/human-activity.ts";
+import { SESSIONS_DIR } from "./core/paths.ts";
+
+/**
+ * 记录"用户最后使用的会话"（与 Web 宿主共用同一份 sessions/last-active-session.json）。
+ *
+ * 定时任务的 target=this_session 用它把自检追加到用户的会话里；只记**人工发起**的
+ * 运行（CLI 的 run 一定是人发起的），不记定时任务自己的运行。
+ */
+function rememberActiveSessionForSchedule(session: Session): void {
+  try {
+    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(SESSIONS_DIR, "last-active-session.json"),
+      JSON.stringify({ id: session.id, at: new Date().toISOString() }),
+      "utf8",
+    );
+  } catch {
+    /* 打点失败不影响主流程 */
+  }
+}
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
@@ -586,6 +606,7 @@ async function main(): Promise<void> {
   const run = async (input: string) => {
     // 人工发起的一轮：刷新跨进程活动打点（后台 Web 宿主的 requireIdle 靠它判断在场）
     markHumanActivity("cli:run");
+    rememberActiveSessionForSchedule(session);
     // 每次运行一个独立的取消控制器：Ctrl+C 中止当前这一轮（workflow 也会被一并取消）
     const controller = new AbortController();
     activeController = controller;

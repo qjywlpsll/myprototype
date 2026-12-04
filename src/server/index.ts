@@ -32,6 +32,9 @@ import { Session } from "../core/session.ts";
 import { SESSIONS_DIR } from "../core/paths.ts";
 import { idleMsSince, markHumanActivity } from "../core/human-activity.ts";
 import { HISTORY_MAX_TURNS, HISTORY_MAX_EVENTS, windowSessionHistory } from "../core/history-window.ts";
+import { COMPACTION_INSTRUCTION } from "../core/compaction.ts";
+import { compactNow } from "../core/manual-compact.ts";
+import { TokenMeter } from "../core/token-meter.ts";
 import { loadConfig } from "../adapters/config.ts";
 import type { McpAttachResult } from "../mcp/tools.ts";
 import type { LspManager } from "../lsp/manager.ts";
@@ -171,6 +174,57 @@ let mcp: McpAttachResult = { tools: [], clients: [], servers: [], failures: [], 
  * 那时的答案要靠 `agent.deliver()` 唤醒一轮新的。运行结束后它只服务这一件事。
  */
 let lastRun: RunState | undefined;
+
+/**
+ * 最后一次**人工使用**的会话（跨重启）。
+ *
+ * 定时任务 target=this_session 表示"追加到当前会话"；宿主内存里的 activeSession
+ * 重启就没了，所以把人工动作（发消息 / 在侧栏切会话）的会话 id 落一份到磁盘。
+ * 注意这是**人工**动作的会话，不记定时任务自己开出来的会话 —— 否则自检会把
+ * 上一次自检会话当成"用户的当前会话"，又变成"另一个会话"。
+ */
+const LAST_ACTIVE_FILE = path.join(SESSIONS_DIR, "last-active-session.json");
+
+function rememberActiveSession(session: Session): void {
+  try {
+    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+    fs.writeFileSync(
+      LAST_ACTIVE_FILE,
+      JSON.stringify({ id: session.id, at: new Date().toISOString() }),
+      "utf8",
+    );
+  } catch {
+    /* 打点失败不影响主流程 */
+  }
+}
+
+function loadRememberedSession(): Session | undefined {
+  let id: string | undefined;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(LAST_ACTIVE_FILE, "utf8")) as { id?: unknown };
+    if (typeof parsed.id === "string" && parsed.id.trim()) id = parsed.id.trim();
+  } catch {
+    /* 还没有打点文件：走下面的兜底 */
+  }
+  if (id) {
+    try {
+      return Session.load(id);
+    } catch {
+      /* 会话被删了：退回"最近更新的顶层会话" */
+    }
+  }
+  // 首启/旧版本没有打点文件时的兜底：取最近更新的顶层会话。
+  // 只在没有打点（或打点指向的会话被删）时走到这里一次。
+  const rows = Session.list().filter((row) => !row.parent && !(row.depth && row.depth > 0));
+  for (const row of rows) {
+    try {
+      return Session.load(row.id);
+    } catch {
+      /* 跳过坏文件 */
+    }
+  }
+  return undefined;
+}
 
 /**
  * 后台任务完成通知的待投递队列。
@@ -518,6 +572,9 @@ async function startRun(
   const repaired = fresh ? 0 : session.repairInterruptedTail();
   if (fresh) sessionEpoch++;
   activeSession = session;
+  // 人工发起的一轮：记下"用户最后使用的会话"（定时任务 target=this_session 靠它找回）。
+  // 定时任务自己（source=schedule）不记 —— 否则自检会把自检会话当成用户当前会话。
+  if (source === "user") rememberActiveSession(session);
   touchSessionIndex(session, fresh ? task : undefined);
   if (planMode) appendPlanMode(session, { active: true });
   agentStates.clear();
@@ -899,13 +956,27 @@ async function deliverScheduledTask(task: {
   /** sessionKey 上次落到的会话（持久化在任务里；本进程缓存只是加速） */
   lastSessionId?: string;
 }): Promise<void> {
-  if (task.target === "this_session" && currentRun) {
-    await currentRun.agent.deliver(task.prompt, "schedule");
+  // target=this_session：追加到"用户最后一次人工使用的会话"。
+  //
+  // 不能再用 sessionKey 映射：那会把任务固定投到它自己开出来的会话里 ——
+  // 用户看到的仍然是"自检在另一个会话"（2026-12-04 的反馈）。
+  if (task.target === "this_session") {
+    if (currentRun) {
+      await currentRun.agent.deliver(task.prompt, "schedule");
+      return;
+    }
+    // 宿主重启后 activeSession 是空的：从跨重启打点找回用户最后用的会话。
+    const remembered = activeSession ?? loadRememberedSession();
+    if (remembered) {
+      activeSession = remembered;
+      sessionEpoch++;
+    }
+    await startRun(task.prompt, "readonly", [], false, "schedule", false);
     return;
   }
   if (currentRun) throw new Error("已有运行在进行，定时任务排队等下一轮（本次不标记 fired）");
 
-  // 带 sessionKey 的任务：固定追加到同一条会话。
+  // target=new：带 sessionKey 的任务固定追加到它自己的会话。
   //
   // 关键：映射必须**持久化在任务上**（lastSessionId），不能只放进程内存 ——
   // 宿主一重启内存映射就丢，下一次触发又新开一条会话（2026-12-03 的真实事故）。
@@ -954,6 +1025,67 @@ async function deliverScheduledTask(task: {
  */
 function idleForMs(): number {
   return idleMsSince(lastHumanInputAt);
+}
+
+// ─────────────────────── 手动压缩 ───────────────────────
+
+/** 同一时间只允许一次手动压缩（连点会两次改写 surface）。 */
+let compacting = false;
+
+/**
+ * 手动压缩完成后刷新侧栏的上下文计量。
+ *
+ * 用估算值（messages + 上次的工具 schema 估算）：下一次真实请求成功时，TokenMeter
+ * 会用 provider 返回的真实 usage 校准，这里只是让"红条"立刻反映压缩效果。
+ */
+function refreshMeterAfterCompaction(session: Session, budget: number): void {
+  const meter = new TokenMeter(budget);
+  const parts = meter.breakdown(session.deriveMessages(), []);
+  const toolsTokens = lastBreakdown?.tools ?? 0;
+  const total = parts.system + toolsTokens + parts.messages;
+  lastBreakdown = { system: parts.system, tools: toolsTokens, messages: parts.messages, total };
+  const prev = lastMeter ?? emptyMeter();
+  lastMeter = {
+    ...prev,
+    budget,
+    lastInput: total,
+    peakInput: Math.max(Number(prev.peakInput) || 0, total),
+    pressure: total / Math.max(1, budget),
+  };
+}
+
+/** 手动压缩触发的记忆蒸馏（和 loop 的 onCompacted 同语义；失败只提示，不影响压缩）。 */
+function distillAfterManualCompaction(
+  session: Session,
+  shadowedSeqs: number[],
+  llm: DeepSeekLlm,
+  cfg: ReturnType<typeof loadConfig>,
+): void {
+  const messages: Message[] = [];
+  for (const seq of shadowedSeqs) {
+    const event = session.log[seq];
+    if (!event) continue;
+    const m = session.deriveEventMessage(event);
+    if (m) messages.push(m);
+  }
+  if (messages.length === 0) return;
+  const memoryDir = cfg.memoryDir ? path.resolve(cfg.cwd, cfg.memoryDir) : MEMORY_DIR;
+  const start = shadowedSeqs[0]!;
+  const end = shadowedSeqs[shadowedSeqs.length - 1]!;
+  void distill({
+    messages,
+    sourceSeqs: [{ session: session.id, start, end }],
+    llm,
+    model: cfg.model,
+    dir: memoryDir,
+    emit: (type, data) => broadcast({ type, ...data }),
+  }).catch((err: unknown) => {
+    broadcast({
+      type: "notice",
+      level: "warn",
+      message: `记忆蒸馏失败（不影响压缩）：${err instanceof Error ? err.message : String(err)}`,
+    });
+  });
 }
 
 /** 宿主调度循环：每 20s 检查一次到期任务。 */
@@ -1079,6 +1211,104 @@ const server = http.createServer(async (req, res) => {
     }
     touchHumanInput(`web:${kind}`);
     return json(res, 200, { ok: true, idleMs: idleForMs() });
+  }
+
+  // 手动压缩：Web 侧栏「压缩」按钮。
+  //
+  // 和自动压缩共用 core/compaction.ts：LLM 生成检查点记录（compaction/summary）+
+  // 一条带 replace 的 user/message 遮蔽旧节点。**日志只追加不删**，只是 surface 不再
+  // 指向旧节点 —— 这就是"投影遮蔽历史"的设计，面板上的 日志/surface/投影 三个数
+  // 会立刻体现：日志变长、surface 变短。
+  if (route === "/api/compact" && req.method === "POST") {
+    if (currentRun) {
+      return json(res, 409, { error: "有运行正在进行：压缩会改写 surface，等这一轮结束或先停止再压" });
+    }
+    const session = activeSession;
+    if (!session) return json(res, 409, { error: "当前没有活动会话：先在左侧选一个会话再压缩" });
+    if (compacting) return json(res, 409, { error: "上一次压缩还没结束，请等它完成" });
+    compacting = true;
+    try {
+      const cfg = loadConfig();
+      const attachments = bootAttachments(cfg.cwd);
+      const llm = new DeepSeekLlm({
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        idleTimeoutMs: cfg.llmIdleTimeoutMs,
+        ...(attachments ? { attachments } : {}),
+      });
+      // 单次摘要请求的 token 上限：按上下文预算取 15%（1M 预算 → 150k）。
+      // 大会话整段几十万 token，直接一次塞给模型可能超上限/又贵又慢，所以分段滚动摘要。
+      const chunkTokens = Math.max(20_000, Math.min(200_000, Math.floor(cfg.contextBudget * 0.15)));
+      const result = await compactNow({
+        session,
+        keepLast: cfg.compactKeepLast,
+        chunkTokens,
+        summarizeOnce: (messages) =>
+          llm.complete({
+            model: cfg.model,
+            system: COMPACTION_INSTRUCTION,
+            messages,
+            maxTokens: 4096,
+          }),
+        emit: (type, data) => {
+          if (type !== "compaction/chunk") return;
+          broadcast({
+            type: "notice",
+            level: "info",
+            message: `压缩：正在摘要第 ${String(data.chunk ?? "?")}/${String(data.total ?? "?")} 段（≈${String(data.tokens ?? "?")} tokens）`,
+          });
+        },
+      });
+
+      if (!result.compacted) {
+        return json(res, 200, {
+          ok: true,
+          compacted: false,
+          reason: result.reason ?? "没有可压缩的区间",
+          logLength: result.logLength,
+          nodes: session.nodeCount,
+        });
+      }
+
+      // 侧栏红条要立刻动，否则用户以为没生效（真实 usage 会在下一次请求时校准）
+      refreshMeterAfterCompaction(session, cfg.contextBudget);
+      // 记忆蒸馏：与自动压缩同一语义（配置开了才做；默认关）
+      if (cfg.memory && cfg.memoryDistillOnCompact && result.shadowedSeqs && result.shadowedSeqs.length > 0) {
+        distillAfterManualCompaction(session, result.shadowedSeqs, llm, cfg);
+      }
+
+      // 广播给所有页面：其它标签页也能看到"压缩发生了"（sysline 由前端渲染）
+      broadcast({
+        type: "compaction",
+        manual: true,
+        regions: result.regions,
+        shadowed: result.shadowed ?? 0,
+        tokensBefore: result.tokensBefore ?? 0,
+        tokensAfter: result.tokensAfter ?? 0,
+        logLength: result.logLength,
+        nodeCount: session.nodeCount,
+        protectedNodes: session.protectedSeqs.length,
+      });
+      return json(res, 200, {
+        ok: true,
+        compacted: true,
+        regions: result.regions,
+        shadowed: result.shadowed ?? 0,
+        chunks: result.chunks,
+        summaryChars: result.summaryChars ?? 0,
+        tokensBefore: result.tokensBefore ?? 0,
+        tokensAfter: result.tokensAfter ?? 0,
+        logLengthBefore: result.logLengthBefore,
+        logLength: result.logLength,
+        nodesBefore: result.nodesBefore,
+        nodesAfter: result.nodesAfter,
+        protectedNodes: session.protectedSeqs.length,
+      });
+    } catch (err) {
+      return json(res, 500, { error: `压缩失败：${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+      compacting = false;
+    }
   }
 
   // 列表：默认只列顶层会话（子代理会话在 sessions/ 里但不上侧栏），按更新时间倒序
@@ -1229,6 +1459,7 @@ const server = http.createServer(async (req, res) => {
       }
       const session = Session.load(id);
       activeSession = session;
+      rememberActiveSession(session);
       sessionEpoch++;
       clearRunView();
       touchSessionIndex(session);

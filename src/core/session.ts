@@ -134,7 +134,7 @@ function dedupeToolResults(messages: Message[]): Message[] {
  *
  * 这一步只改"视图"，日志一个字节不动 —— 读路径保持无副作用。
  */
-function pairToolResults(messages: Message[]): Message[] {
+export function pairToolResults(messages: Message[]): Message[] {
   const results = new Map<string, Extract<Block, { type: "tool-result" }>>();
   for (const message of messages) {
     if (message.role !== "tool") continue;

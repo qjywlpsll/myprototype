@@ -10,6 +10,7 @@
  */
 
 import type { Message } from "../domain/index.ts";
+import { pairToolResults } from "./session.ts";
 import type { Session } from "./session.ts";
 
 const SUMMARY_OPEN = "<compacted-summary>";
@@ -141,10 +142,26 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
   // 锚点把区间切成多段；每段各自修边界、各自压缩。
   const runs = splitRuns(session, nodes, first, last);
 
-  let regions = 0;
-  let shadowedTotal = 0;
-  let summaryChars = 0;
-  const shadowedSeqs: number[] = [];
+  // 阶段 ①：先把所有区间规划好、摘要好 —— **这一步只读，不碰日志**。
+  //
+  // 为什么不能边规划边写：
+  //   1. 摘要可能失败（网络/模型报错）。边写边摘要会留下"第一个区间写了、第二个
+  //      区间没写"的半截压缩；
+  //   2. runs 的下标是按**压缩前**的 surface 算的。一旦先写了一个 replace，
+  //      nodes 数组会变短，后面 run 的下标全部错位 —— 2026-12-03 23:03 的真实事故：
+  //      3 个锚点分段，第一段写完后第二段 replace 抛错，留下一条没有 replace 的孤儿 summary。
+  //
+  // 阶段 ② 才写日志：summary 事件不进 surface，先按自然顺序写；replace 从右往左写，
+  // 保证每个 startSeq/endSeq 落到 append 时仍指向原来那些节点（左边区间永远不受右边影响）。
+  interface PlannedRegion {
+    startSeq: number;
+    endSeq: number;
+    region: number[];
+    text: string;
+    originalMessages: number;
+  }
+
+  const plans: PlannedRegion[] = [];
   const skipped: string[] = [];
 
   for (const run of runs) {
@@ -166,6 +183,7 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
     const region = nodes.slice(run.start, end);
     const startSeq = region[0];
     const endSeq = region[region.length - 1];
+    if (startSeq === undefined || endSeq === undefined) continue;
 
     const regionMessages: Message[] = [];
     for (const seq of region) {
@@ -177,30 +195,21 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
       continue;
     }
 
-    const body = await opts.summarize(regionMessages);
-    const text = `${CHECKPOINT_PREAMBLE}\n\n${SUMMARY_OPEN}\n${body.trim()}\n${SUMMARY_CLOSE}`;
-
-    // 先写摘要事件（纯日志，不进 surface）
-    const summaryEvent = session.append("compaction/summary", {
-      shadowedSeqs: region,
+    // 摘要请求也必须是合法请求形状：把 tool_result 排回 tool_use 后面。
+    // 历史里可能有"调用与结果之间插了别的消息"的旧痕迹（多进程写坏过的会话），
+    // 不重排的话摘要请求本身就会 400。
+    const summaryInput = pairToolResults(regionMessages);
+    const body = await opts.summarize(summaryInput);
+    plans.push({
+      startSeq,
+      endSeq,
+      region,
       originalMessages: regionMessages.length,
-      summary: text,
+      text: `${CHECKPOINT_PREAMBLE}\n\n${SUMMARY_OPEN}\n${body.trim()}\n${SUMMARY_CLOSE}`,
     });
-
-    // 再写 replace：sourceEventSeqs 必须覆盖全部被遮蔽节点
-    session.append(
-      "user/message",
-      { message: { role: "user", content: [{ type: "text", text }] } satisfies Message },
-      { op: "replace", startSeq, endSeq, sourceEventSeqs: [summaryEvent.event.seq, ...region] },
-    );
-
-    regions++;
-    shadowedTotal += region.length;
-    shadowedSeqs.push(...region);
-    summaryChars += text.length;
   }
 
-  if (regions === 0) {
+  if (plans.length === 0) {
     return {
       compacted: false,
       regions: 0,
@@ -209,12 +218,32 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
     };
   }
 
+  // 阶段 ②：写日志（只追加）。
+  const summarySeqs = plans.map(
+    (plan) =>
+      session.append("compaction/summary", {
+        shadowedSeqs: plan.region,
+        originalMessages: plan.originalMessages,
+        summary: plan.text,
+      }).event.seq,
+  );
+  for (let i = plans.length - 1; i >= 0; i--) {
+    const plan = plans[i]!;
+    // 先写摘要事件（纯日志，不进 surface），再写 replace：sourceEventSeqs 必须覆盖全部被遮蔽节点。
+    session.append(
+      "user/message",
+      { message: { role: "user", content: [{ type: "text", text: plan.text }] } satisfies Message },
+      { op: "replace", startSeq: plan.startSeq, endSeq: plan.endSeq, sourceEventSeqs: [summarySeqs[i]!, ...plan.region] },
+    );
+  }
+
+  const shadowedSeqs = plans.flatMap((plan) => plan.region);
   return {
     compacted: true,
-    regions,
-    shadowed: shadowedTotal,
+    regions: plans.length,
+    shadowed: shadowedSeqs.length,
     shadowedSeqs,
-    summaryChars,
+    summaryChars: plans.reduce((n, plan) => n + plan.text.length, 0),
     tokensBefore,
     tokensAfter: estimateMessages(session.deriveMessages()),
   };

@@ -203,6 +203,7 @@ node src/main.ts --resume s_xxxx           # 继续某个会话
 - **日志里有事件 ≠ 模型能看到**：只有 `system/message`、`user/message`、`assistant/message`、`tool/result`、`developer/message`（以及约束锚点）能进 surface；
 - 可以直接读 jsonl（一行一个 JSON）；不要手改，改了就破坏"可重放"；
 - 敏感：日志含完整工具参数与输出 —— 不要随手贴到聊天里、不要提交。
+- Web 输入框上方有「压缩」按钮：手动触发一次压缩（模型生成检查点记录 + 一条 replace 事件遮蔽旧节点）。**日志不删**，只是 surface/投影变短；侧栏的 日志/surface/投影 三个数字会立刻体现效果。
 
 > 区分：**DeepSeek Harness 本体**（GUI）也有自己的日志，在 `%USERPROFILE%\.dsh\sessions\<工作区转义名>\session.v4.jsonl.zstd`（zstd 压缩）。那是另一个系统的日志，和本项目的 `sessions\` 无关。
 
@@ -220,7 +221,7 @@ node src/main.ts --resume s_xxxx           # 继续某个会话
 | 会话目录太大                          | 备份后清理 `sessions\*.jsonl`；`--resume` 的会话别删                                                         |
 | 子代理报告结尾像被截断                | 先看通知里的"报告共 N 字符"：超出 `subagentReportChars`（默认 12000）的部分在 `sessions/subagent-output/` 里 |
 | LLM 400 `each tool_use must have a single result` | 投影层已会把 tool_result 重排到 tool_use 后面并去重；仍报错说明**跑的是旧进程**（重启 Web/CLI）。日志里若出现 `tool_use` 与结果之间插了 user 消息（后台任务通知），是旧版本并发写历史留下的痕迹，新代码已从源头修复 |
-| 定时任务误触发 / 该跑不跑 | `require_idle` 看的是**跨进程**人工活动：CLI 发消息、Web 页面可见时的心跳都算"人在"；页面可见时不会触发，切后台/关页面超过 `idle_after_ms` 才跑。查 `sessions\human-activity.json` 时间戳；带 `session_key` 的任务复用同一条会话（`lastSessionId` 持久化在 `schedules.json`） |
+| 定时任务误触发 / 该跑不跑 | `require_idle` 看的是**跨进程**人工活动：CLI 发消息、Web 页面可见时的心跳都算"人在"；页面可见时不会触发，切后台/关页面超过 `idle_after_ms` 才跑。查 `sessions\human-activity.json` 时间戳。投递目标：`this_session` 追加到你最后使用的会话（打点 `sessions\last-active-session.json`，宿主重启也能找回）；`new` 才另开会话，带 `session_key` 时固定复用（`lastSessionId` 持久化在 `schedules.json`） |
 
 ---
 
