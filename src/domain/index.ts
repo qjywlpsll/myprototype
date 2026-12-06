@@ -43,4 +43,4 @@ export type {
 
 export type { SurfaceOp, SessionEvent, SessionMeta, AppendResult, SessionLike } from "./session.ts";
 
-export type { StepEndReason, TurnEndReason, Emit } from "./loop.ts";
+export type { StepEndReason, TurnEndReason, Emit, AgentKind } from "./loop.ts";

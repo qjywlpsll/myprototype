@@ -58,6 +58,65 @@ export interface Summarizer {
   (messages: Message[]): Promise<string>;
 }
 
+/**
+ * 把待压缩区间的消息转成**纯文本转录**再交给摘要模型。
+ *
+ * 为什么必须转：DeepSeek 的 Anthropic 兼容端点要求"带 tool_use 的 assistant 轮
+ * 必须把当时的 thinking 块原样带回"，否则按 tool_call_id 回捞，回捞失败直接 400
+ * （`The content[].thinking in the thinking mode must be passed back to the API`）。
+ * 本 harness 目前不保存 thinking 增量，压缩又把历史切块/重排，回捞会失败。
+ *
+ * 摘要本来也不需要工具协议：把 tool-call / tool-result 摊平成带 id 的文本，
+ * 只保留 user/assistant 两种角色、相邻同角色合并、首条必须是 user，
+ * 这样请求既小又不会被 thinking 校验卡住。
+ */
+export function asPlainTextMessages(messages: readonly Message[]): Message[] {
+  const out: Message[] = [];
+  const push = (role: "user" | "assistant", text: string): void => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const last = out[out.length - 1];
+    if (last && last.role === role) {
+      last.content.push({ type: "text", text: trimmed });
+      return;
+    }
+    out.push({ role, content: [{ type: "text", text: trimmed }] });
+  };
+
+  for (const message of messages) {
+    const parts: string[] = [];
+    for (const block of message.content) {
+      switch (block.type) {
+        case "text":
+          parts.push(block.text);
+          break;
+        case "tool-call":
+          parts.push(
+            `【调用工具】${block.name}（id=${block.id}）\n参数：${JSON.stringify(block.input).slice(0, 2000)}`,
+          );
+          break;
+        case "tool-result":
+          parts.push(
+            `【工具结果】${block.toolCallId}${block.isError ? "（错误）" : ""}\n${block.content.slice(0, 2000)}`,
+          );
+          break;
+        case "image":
+          parts.push(`【图片 ${block.image.mediaType}】`);
+          break;
+      }
+    }
+    const text = parts.join("\n").trim();
+    if (!text) continue;
+    push(message.role === "assistant" ? "assistant" : "user", text);
+  }
+
+  if (out.length === 0) return [{ role: "user", content: [{ type: "text", text: "（没有可摘要的文本内容）" }] }];
+  if (out[0]!.role === "assistant") {
+    out.unshift({ role: "user", content: [{ type: "text", text: "以下是待压缩的对话记录：" }] });
+  }
+  return out;
+}
+
 export interface CompactOptions {
   keepLast: number;
   minShadow?: number;
@@ -133,7 +192,8 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
   const minShadow = opts.minShadow ?? 2;
   const tokensBefore = estimateMessages(session.deriveMessages());
 
-  const first = 1; // 节点 0 = 系统提示词，受保护
+  // 节点 0 通常是系统提示词；会话也可能没有 system/message，不能盲目跳过第一条用户消息。
+  const first = nodes.length > 0 && session.log[nodes[0]!]?.type === "system/message" ? 1 : 0;
   const last = nodes.length - opts.keepLast;
   if (last <= first) {
     return { compacted: false, regions: 0, reason: `可压缩区间不足（需要 ${minShadow}，实际 ${Math.max(0, last - first)}）` };
@@ -218,6 +278,10 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
     };
   }
 
+  // 阶段 ① 完成、写日志之前：先做台账硬校验。
+  // 同一段原文若已被消费过，直接拒绝——绝不能先写 summary 再事后告警。
+  session.assertCompactionAvailable(plans.map((p) => ({ startSeq: p.startSeq, endSeq: p.endSeq })));
+
   // 阶段 ②：写日志（只追加）。
   const summarySeqs = plans.map(
     (plan) =>
@@ -238,6 +302,19 @@ export async function compact(session: Session, opts: CompactOptions): Promise<C
   }
 
   const shadowedSeqs = plans.flatMap((plan) => plan.region);
+  // 压缩台账：记录"这段原文已被消费一次"（重复区间会被 recordCompaction 拒绝）。
+  // 台账写失败不影响已提交的压缩；只提示，留给下一次审计。
+  try {
+    session.recordCompaction({
+      startSeq: Math.min(...plans.map((p) => p.startSeq)),
+      endSeq: Math.max(...plans.map((p) => p.endSeq)),
+      regions: plans.map((p) => ({ startSeq: p.startSeq, endSeq: p.endSeq })),
+      summarySeqs,
+      artifact: "summary",
+    });
+  } catch (err) {
+    console.warn(`[compaction] 压缩台账写入失败：${err instanceof Error ? err.message : String(err)}`);
+  }
   return {
     compacted: true,
     regions: plans.length,

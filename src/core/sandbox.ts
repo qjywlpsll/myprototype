@@ -47,6 +47,19 @@ export const WIDER_MODES: Record<SandboxMode, readonly SandboxMode[]> = {
   "danger-full-access": [],
 };
 
+/**
+ * 两个模式的**交集**（更窄的那个）。
+ *
+ * 用途：上级把自己的能力授予下级时，**授予不能提权**。
+ * 上级只有 read-only 时，无论它声明授予什么，下级最多只能 read-only。
+ */
+export function narrowerMode(a: SandboxMode, b: SandboxMode): SandboxMode {
+  if (a === b) return a;
+  if (a === "read-only" || b === "read-only") return "read-only";
+  if (a === "workspace-write" || b === "workspace-write") return "workspace-write";
+  return "danger-full-access";
+}
+
 /** schema 里枚举的升权目标（schema 是全局的；"当前模式"在执行时校验）。 */
 export const ESCALATION_TARGETS: readonly SandboxMode[] = ["workspace-write", "danger-full-access"];
 
@@ -175,13 +188,28 @@ export function sandboxModeForPolicy(
 
 // ─────────────────────── 路径边界 ───────────────────────
 
-/** 规范化为"真实绝对路径"（尽量解符号链接；不存在时退回 resolve）。 */
+/**
+ * 规范化为"真实绝对路径"（尽量解符号链接；不存在时退回 resolve）。
+ *
+ * **必须解析最近存在的祖先**：写新文件时目标本身不存在，若直接 `path.resolve`
+ * 就会漏掉工作区里的目录联接（Windows junction / POSIX 软链）——
+ * `ws\esc -> 工作区外` 时 `ws\esc\新文件` 会被判成"在工作区内"，实际写到外面。
+ */
 export function realish(p: string): string {
   const abs = path.resolve(p);
-  try {
-    return fs.realpathSync.native(abs);
-  } catch {
-    return abs;
+  // 从目标往上找第一个存在的祖先；不存在的层级只是文件名，不含链接
+  let existing = abs;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(existing);
+      return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return abs; // 到根仍不存在：退回字面路径
+      tail.push(path.basename(existing));
+      existing = parent;
+    }
   }
 }
 

@@ -17,6 +17,11 @@
           <div class="logo"><span class="logo-mark">◇</span><span class="logo-text">myprototype</span></div>
           <span id="sessionCount" class="sb-count" title="顶层会话数"></span>
         </div>
+        <!-- 长期员工（leader 雇佣的小弟）：点开是只读的独立会话 -->
+        <div id="staffSection" class="staff-section hidden">
+          <div class="staff-head">👥 员工 <span id="staffCount" class="sb-count"></span></div>
+          <div id="staffList" class="staff-list"></div>
+        </div>
         <button id="newSessionBtn" class="new-session" title="清空当前会话，下一次发送会新建一个会话">
           <span class="plus">＋</span> 新会话
         </button>
@@ -63,6 +68,10 @@
 
         <main class="layout">
           <section class="stream-wrap">
+            <div id="staffViewBar" class="staff-viewbar hidden">
+              <span>正在查看员工：<strong id="staffViewName">—</strong> · 只读</span>
+              <button id="staffViewBack" class="btn ghost" type="button">返回主会话</button>
+            </div>
             <div id="historyNote" class="history-note" hidden></div>
             <div id="stream" class="stream"></div>
 
@@ -119,13 +128,23 @@
             </div>
 
             <div class="card">
-              <h3>任务清单 <span id="todoCount" class="badge">0</span></h3>
+              <h3>任务清单 <span id="todoCount" class="badge">0</span><button id="todoClear" class="mini" type="button" title="隐藏已完成的清单项（不删日志）">清理</button></h3>
               <ul id="todos" class="todos"><li class="empty">暂无（多步任务时模型会维护）</li></ul>
             </div>
 
             <div class="card">
               <h3>子代理 / 阶段</h3>
               <ul id="agents" class="agents"><li class="empty">暂无</li></ul>
+            </div>
+
+            <div class="card">
+              <h3>任务板 <span id="taskCount" class="badge">0</span><button id="taskClear" class="mini" type="button" title="隐藏已完成/已取消的任务（任务记录仍在磁盘）">清理</button></h3>
+              <ul id="tasks" class="agents"><li class="empty">暂无（leader 会用 task_create 建任务）</li></ul>
+            </div>
+
+            <div class="card">
+              <h3>触发器 <span id="triggerCount" class="badge">0</span><button id="triggerClear" class="mini" type="button" title="隐藏已处理的历史触发（事件仍在磁盘）">清理</button></h3>
+              <ul id="triggers" class="agents"><li class="empty">暂无（sessions/inbox 投文件 / webhook / 定时器）</li></ul>
             </div>
           </aside>
         </main>
@@ -144,7 +163,7 @@
               <button id="runBtn" class="send-btn" title="发送">↑</button>
             </div>
           </div>
-          <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · 运行中发送 = 补充信息</div>
+          <div class="composer-hint">Enter 发送 · Shift+Enter 换行 · 运行中发送 = 排队到下一轮（不打断当前执行）</div>
         </footer>
       </div>
     </div>

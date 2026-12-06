@@ -25,6 +25,7 @@ import { SECTION_ORDERS, defaultSystemPromptRegistry, staticSection } from "../c
 import type { ToolRegistry } from "../tools/index.ts";
 import { resolvePreset, resolveThoroughness, PRESET_NAMES } from "./presets.ts";
 import type { Preset, Thoroughness } from "./presets.ts";
+import { narrowerMode } from "../core/sandbox.ts";
 import type {
   ApprovalChannel,
   Emit,
@@ -60,6 +61,16 @@ export interface HubOptions {
   runtimeContext?: boolean;
   policyName?: string;
   /**
+   * 沙箱配置：**必须由装配层传**。
+   *
+   * 不传时 `Agent` 的库层默认是 `danger-full-access`——也就是说
+   * "config 里配了 workspace-write，子代理却全盘可写"。装配层一直传了 `sandbox:`，
+   * 但这里没有字段会被静默丢掉（fs/shell 工具的写边界就只剩策略围栏）。
+   */
+  sandbox?: import("../core/sandbox.ts").SandboxConfig;
+  /** 计划模式下是否硬性只读（子代理同样受它约束）；缺省给 `Agent` 的默认值 true。 */
+  planModeStrict?: boolean;
+  /**
    * 子代理的系统提示词注册表**工厂**。
    *
    * 为什么是工厂不是实例：每个子代理要一份自己的注册表（再加 preset 的角色说明），
@@ -76,6 +87,14 @@ export interface HubOptions {
   emit: Emit;
   /** 默认 1：只有根能委派，子代理不能再往下派。 */
   maxDepth: number;
+  /**
+   * 长期员工往下委派的上限（默认 2）。
+   *
+   * 员工本身 depth=1，所以它的子代理是 depth=2；它的子代理不能再往下派。
+   * 这里按**父级 kind** 选择上限，而不是简单调大 `maxDepth` ——
+   * 否则根的子代理也会被允许继续委派，行为就变了。
+   */
+  memberMaxDepth?: number;
   /** 同时活跃的子代理上限。 */
   maxConcurrent: number;
   /**
@@ -115,6 +134,16 @@ export interface StartRequest {
    * 工具越少，模型的选择质量越高（笔记 04）。这条让父级能按任务临时再收一刀。
    */
   tools?: readonly string[];
+  /**
+   * **本次授予**的沙箱能力（可选）。
+   *
+   * 语义是"启动者决定子代理能做什么"，但**授予不能提权**：
+   * 实际生效模式 = `narrowerMode(父级当前生效模式, 本字段)`。
+   *   - 不传 = 授予父级当前的全部能力（默认，向后兼容）；
+   *   - 传 `read-only` = 派一个只读子代理（哪怕父级全盘可写）；
+   *   - 父级本身是 `read-only` 时传 `workspace-write` 也只得到 `read-only`。
+   */
+  sandbox?: import("../core/sandbox.ts").SandboxMode;
   /** 父级的中止信号：父级被取消时，子代理一起停（取消贯通）。 */
   signal?: AbortSignal;
 }
@@ -137,14 +166,37 @@ export class SubagentHub {
     this.opts = opts;
   }
 
+  /** 某个父级还能不能继续往下派：员工是 2 层，子代理是 1 层（按 kind 判定，不看 depth 猜）。 */
+  private depthLimitFor(parent: Agent): number {
+    return parent.kind === "member" ? (this.opts.memberMaxDepth ?? 2) : this.opts.maxDepth;
+  }
+
+  /**
+   * 子代理实际拿到的沙箱配置 = 父级当前生效能力 ∩ 本次授予。
+   *
+   * 三条都是刻意的：
+   *   - **不传授予** → 继承父级当前能力（"子代理权限由启动它的 agent 赋予"的默认形态）；
+   *   - **授予只能收窄不能放宽**（`narrowerMode`）：`read-only` 的父级授予不了 `workspace-write`，
+   *     否则"授予"就成了绕过自身边界的通道；
+   *   - 父级没有沙箱配置（纯内存/测试构造函数）时，退回 hub 的部署配置。
+   */
+  private grantedSandbox(parent: Agent, granted?: import("../core/sandbox.ts").SandboxMode): import("../core/sandbox.ts").SandboxConfig | undefined {
+    const inherited = parent.effectiveSandbox ?? this.opts.sandbox;
+    if (!inherited) return undefined;
+    const ceiling = narrowerMode(inherited.mode, granted ?? inherited.mode);
+    return { ...inherited, mode: ceiling };
+  }
+
   /** 立刻返回子代理全名，真正的执行在后台。 */
   start(req: StartRequest): string {
     const parent = req.parent;
     const depth = parent.depth + 1;
+    // 员工（长期）可以有自己的一层子代理；普通子代理仍然不能继续往下派。
+    const depthLimit = this.depthLimitFor(parent);
 
-    if (depth > this.opts.maxDepth) {
+    if (depth > depthLimit) {
       throw new Error(
-        `委派深度超限（当前 ${parent.depth}，上限 ${this.opts.maxDepth}）。` +
+        `委派深度超限（当前 ${parent.depth}，上限 ${depthLimit}）。` +
           `不要再调用 subagent，请直接自己完成这部分工作。`,
       );
     }
@@ -180,6 +232,7 @@ export class SubagentHub {
         thoroughness,
         ...(signal ? { signal } : {}),
         ...(req.tools && req.tools.length > 0 ? { tools: req.tools } : {}),
+        ...(this.grantedSandbox(parent, req.sandbox) ? { sandbox: this.grantedSandbox(parent, req.sandbox) } : {}),
       });
     } catch (err) {
       this.controllers.delete(full);
@@ -246,6 +299,7 @@ export class SubagentHub {
       preset,
       thoroughness,
       ...(signal ? { signal } : {}),
+      ...(this.grantedSandbox(parent, req.sandbox) ? { sandbox: this.grantedSandbox(parent, req.sandbox) } : {}),
     });
 
     this.running.set(full, child);
@@ -444,6 +498,8 @@ export class SubagentHub {
     thoroughness: Thoroughness;
     signal?: AbortSignal;
     tools?: readonly string[];
+    /** 父子代理实际生效的沙箱（已按"授予 ∩ 父级能力"求过交） */
+    sandbox?: import("../core/sandbox.ts").SandboxConfig;
   }): Agent {
     const { parent, full, depth, fork, preset, thoroughness } = args;
     const meta: SessionMeta = {
@@ -492,9 +548,13 @@ export class SubagentHub {
           if (preset.guidance) prompt.add(staticSection("preset-guidance", SECTION_ORDERS.PRESET_GUIDANCE, preset.guidance));
           prompt.add(
             staticSection(
-              "delegation",
+              // 注意：段位 id 不能叫 "delegation" —— 注册表里已有主级的 `delegation`
+              // （`defaultSystemPromptRegistry`，order 同为 SECTION_ORDERS.DELEGATION）。
+              // 重名会被 `SystemPromptRegistry.add()` fail-loud 抛异常（启动即崩）。
+              // 主级那条按 depth 渲染，子代理这里只补"还能不能继续往下派"的一句。
+              "delegation-depth",
               SECTION_ORDERS.DELEGATION,
-              depth < this.opts.maxDepth
+              depth < this.depthLimitFor(parent)
                 ? "- 你还可以继续委派子代理（但除非任务确实庞大，否则自己做更快）。"
                 : "- 你已经到达委派深度上限，不要再调用 subagent，自己完成。",
             ),
@@ -534,6 +594,9 @@ export class SubagentHub {
       ...(this.opts.retryPolicy ? { retryPolicy: this.opts.retryPolicy } : {}),
       ...(this.opts.runtimeContext !== undefined ? { runtimeContext: this.opts.runtimeContext } : {}),
       ...(this.opts.policyName ? { policyName: this.opts.policyName } : {}),
+      // 沙箱是**能力边界**：不往下传就等于"配置写了 workspace-write，子代理全盘可写"
+      ...(args.sandbox ?? this.opts.sandbox ? { sandbox: args.sandbox ?? this.opts.sandbox } : {}),
+      ...(this.opts.planModeStrict !== undefined ? { planModeStrict: this.opts.planModeStrict } : {}),
       ...(args.signal ? { signal: args.signal } : {}),
     });
 
@@ -614,6 +677,13 @@ export function createSubagentTool(hub: SubagentHub, owner: Agent, kind: "subage
             "可选：只给这个子代理这些工具（在当前 preset 允许范围内再收窄）。" +
             "工具越少，选择质量越高；不确定就别传，默认给 preset 的全部工具。",
         },
+        sandbox: {
+          type: "string",
+          enum: ["read-only", "workspace-write", "danger-full-access"],
+          description:
+            "**授予**子代理的写边界。默认 = 继承你当前的能力；传 read-only 可派一个只读子代理。" +
+            "授予只会收窄不会放宽：你自己是 read-only 时，传什么都只得到 read-only。",
+        },
       },
       required: ["description", "prompt"],
     },
@@ -627,6 +697,7 @@ export function createSubagentTool(hub: SubagentHub, owner: Agent, kind: "subage
           ...(input.preset ? { preset: String(input.preset) } : {}),
           ...(input.thoroughness ? { thoroughness: String(input.thoroughness) } : {}),
           ...(Array.isArray(input.tools) ? { tools: input.tools.map((t) => String(t)) } : {}),
+          ...(typeof input.sandbox === "string" ? { sandbox: input.sandbox as import("../core/sandbox.ts").SandboxMode } : {}),
           // 取消贯通：父级按停，子代理跟着停
           ...(owner.abortSignal ? { signal: owner.abortSignal } : {}),
           fork: isFork,

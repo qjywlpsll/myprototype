@@ -92,8 +92,12 @@ export function createExitPlanModeTool(session: Session, options: ExitPlanModeOp
         });
         options.emit?.("plan/approved", { chars: plan.length, at: next.approvedAt });
         return {
+          // 批准的是**计划文本**，不是"接下来所有工具调用"。写清边界，
+          // 否则一个被注入的模型会把"计划批过了"当成"写权限到手了"。
           content:
-            `计划已批准，已退出计划模式。现在可以开始执行了。\n\n（计划开头）\n${plan.split(/\r?\n/).slice(0, 3).join("\n")}`,
+            `计划已批准，已退出计划模式。现在可以开始执行了。\n` +
+            `批准范围 = 这份计划本身；执行时每个写/执行类工具仍然要过各自的策略检查点。\n\n` +
+            `（计划开头）\n${plan.split(/\r?\n/).slice(0, 3).join("\n")}`,
         };
       } catch (err) {
         if (err instanceof PlanModeError) {

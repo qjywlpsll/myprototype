@@ -24,7 +24,7 @@
  */
 
 import type { Message } from "../domain/index.ts";
-import { compact, estimateMessages, type Summarizer } from "./compaction.ts";
+import { compact, estimateMessages, asPlainTextMessages, type Summarizer } from "./compaction.ts";
 import type { Session } from "./session.ts";
 
 export interface CompactNowOptions {
@@ -80,7 +80,9 @@ export async function compactNow(opts: CompactNowOptions): Promise<CompactNowRes
     let rolling = "";
     for (let i = 0; i < pieces.length; i++) {
       const piece = pieces[i]!;
-      const tokens = estimateMessages(piece);
+      // 先摊平成纯文本：摘要不需要工具协议，也避免 DeepSeek 的 thinking 回传校验 400。
+      const flat = asPlainTextMessages(piece);
+      const tokens = estimateMessages(flat);
       // 第二段开始把上一段摘要当作既有检查点喂进去：COMPACTION_INSTRUCTION 里明确要求
       // 遇到 <compacted-summary> 时"合并仍成立的事实、丢掉过时的"，而不是照抄。
       const input: Message[] = rolling
@@ -89,9 +91,9 @@ export async function compactNow(opts: CompactNowOptions): Promise<CompactNowRes
               role: "user",
               content: [{ type: "text", text: `<compacted-summary>\n${rolling}\n</compacted-summary>` }],
             },
-            ...piece,
+            ...flat,
           ]
-        : piece;
+        : flat;
       opts.emit?.("compaction/chunk", { chunk: i + 1, total: pieces.length, tokens });
       const text = await opts.summarizeOnce(input, { chunk: i + 1, total: pieces.length, tokens });
       if (!text.trim()) throw new Error(`摘要模型返回空内容（第 ${i + 1}/${pieces.length} 段）`);

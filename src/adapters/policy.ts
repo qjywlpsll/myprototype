@@ -19,6 +19,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { normalizePolicyName } from "../core/policy-modes.ts";
+import { isWithin, realish } from "../core/sandbox.ts";
 import type { ApprovalScope, Policy, PolicyDecision, PolicyInput } from "../domain/index.ts";
 
 export type EscapeAction = "deny" | "ask" | "allow";
@@ -103,7 +104,7 @@ export function confinePaths(
   inner: Policy,
   opts: { onEscape?: EscapeAction; keys?: string[] } = {},
 ): Policy {
-  const root = path.resolve(baseCwd);
+  const root = realish(path.resolve(baseCwd));
   const keys = opts.keys ?? DEFAULT_PATH_KEYS;
   const onEscape: EscapeAction = opts.onEscape ?? "deny";
 
@@ -112,9 +113,10 @@ export function confinePaths(
       const v = p.input[k];
       if (typeof v !== "string" || v.length === 0) continue;
 
-      const abs = path.resolve(root, v);
-      const rel = path.relative(root, abs);
-      const escaped = rel.startsWith("..") || path.isAbsolute(rel);
+      // 用 realish（会解析工作区内的目录联接/软链，且对"尚未创建的文件"
+      // 解析最近存在祖先）：纯词法的 path.relative 会被 `ws\esc -> 外部` 骗过。
+      const abs = realish(path.resolve(root, v));
+      const escaped = !isWithin(root, abs);
       if (!escaped) continue;
 
       if (onEscape === "allow") return inner(p);
@@ -147,8 +149,11 @@ export function policyByName(name: string, cwd: string): Policy {
       // 完全信任：连围栏都不挂 —— 本机任意路径都放行（沙箱同步放开，见 core/sandbox.ts）
       return trustAll;
     case "allow":
-    default:
       return confinePaths(cwd, allowAll, { onEscape: "allow" });
+    default:
+      // **不认识的策略名绝不能落到"全放行且无围栏"**：那是拼写错误 = 一次静默提权。
+      // 入口（CLI/Web/staff 装配）都已校验过名字，这里只是最后一道兜底：fail-closed。
+      return confinePaths(cwd, readOnlyNet, { onEscape: "deny" });
   }
 }
 
@@ -157,11 +162,8 @@ export function policyByName(name: string, cwd: string): Policy {
  * 目标路径是否落在某个已授权目录之内。
  */
 export function isWithinRememberedDir(target: string, remembered: readonly string[]): boolean {
-  const abs = path.resolve(target);
-  return remembered.some((dir) => {
-    const rel = path.relative(dir, abs);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-  });
+  const abs = realish(path.resolve(target));
+  return remembered.some((dir) => isWithin(realish(path.resolve(dir)), abs));
 }
 
 /**
@@ -169,7 +171,7 @@ export function isWithinRememberedDir(target: string, remembered: readonly strin
  * 文件 → 它的父目录；目录 → 它自己。
  */
 export function rememberRootFor(target: string): string {
-  const abs = path.resolve(target);
+  const abs = realish(path.resolve(target));
   try {
     return fs.statSync(abs).isDirectory() ? abs : path.dirname(abs);
   } catch {

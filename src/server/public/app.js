@@ -30,6 +30,16 @@ const archivedToggleEl = $("archivedToggle");
 const childrenToggleEl = $("childrenToggle");
 const planBtn = $("plan-btn");
 const compactBtn = $("compactBtn");
+const staffSection = $("staffSection");
+const staffListEl = $("staffList");
+const staffCountEl = $("staffCount");
+const staffViewBar = $("staffViewBar");
+const staffViewName = $("staffViewName");
+const staffViewBack = $("staffViewBack");
+const taskCountEl = $("taskCount");
+const taskListEl = $("tasks");
+const triggerCountEl = $("triggerCount");
+const triggerListEl = $("triggers");
 
 // ─────────────────────── 全局状态 ───────────────────────
 
@@ -64,10 +74,34 @@ let planArmed = false;
 const pendingImages = [];
 /** 运行中发送请求还没回来：别让状态轮询把 running 又按回去 */
 let sendInFlight = false;
+/** sendInFlight 的开始时间：卡住超过 watchdog 就恢复（防止一次请求异常把 running 永久钉死） */
+let sendStartedAt = 0;
+/** 正在执行手动压缩（这时才真正禁用按钮） */
+let compacting = false;
 /** 侧栏当前显示的是"已归档"列表（点击标题栏的 🗄 切换） */
 let showingArchived = false;
 /** 侧栏是否展开子代理会话（🤖 切换）。子代理各有独立会话日志，默认收起避免刷屏 */
 let showingChildren = false;
+/** 长期员工：列表缓存 / 员工 id 集合（用来把员工事件挡在 leader 主时间线外） */
+let staffEmployees = [];
+let staffEmployeesEnabled = false;
+let staffIds = new Set();
+/** 团队任务板缓存（右侧面板） */
+let teamTasks = [];
+/** 触发层缓存（右侧面板） */
+let triggerEvents = [];
+/** 右侧已完成项在界面上的保留时长；到点自动隐藏，历史仍在磁盘 */
+const SIDE_RETENTION_MS = 10 * 60_000;
+/** 用户手动“清理”掉的任务/触发/已完成清单项（只影响右侧展示） */
+const dismissedTaskIds = new Set();
+const dismissedTriggerIds = new Set();
+const dismissedTodoCompleted = new Set();
+let lastTodos = [];
+/**
+ * 员工会话查看模式：非空 = 正在只读查看某个员工的独立会话。
+ * 注意它**不改** activeSessionId —— 否则下一条消息会发给员工，而不是 leader。
+ */
+let staffView = null;
 
 // ─────────────────────── 基础工具 ───────────────────────
 
@@ -1309,16 +1343,23 @@ function renderGoal(goal) {
 }
 
 function renderTodos(todos) {
+  lastTodos = Array.isArray(todos) ? todos : [];
   const ul = $("todos");
   const badge = $("todoCount");
   if (!ul || !badge) return;
-  badge.textContent = String(Array.isArray(todos) ? todos.length : 0);
-  if (!Array.isArray(todos) || todos.length === 0) {
+  const active = lastTodos.filter((t) => String(t.status ?? "pending") !== "completed");
+  const completed = lastTodos
+    .filter((t) => String(t.status ?? "pending") === "completed")
+    .filter((t) => !dismissedTodoCompleted.has(String(t.content ?? "")));
+  // 已完成项最多留 2 条提示“刚做完什么”，其余收起；清理按钮可一次隐藏。
+  const shown = [...active, ...completed.slice(0, 2)];
+  badge.textContent = String(active.length);
+  if (shown.length === 0) {
     ul.innerHTML = '<li class="empty">暂无（模型会在多步任务里自己维护）</li>';
     return;
   }
   const label = { pending: "待办", in_progress: "进行中", completed: "已完成" };
-  ul.innerHTML = todos
+  ul.innerHTML = shown
     .map((t) => {
       const status = String(t.status ?? "pending");
       return `<li class="todo-${esc(status)}"><span class="todo-status">${label[status] ?? esc(status)}</span> ${esc(
@@ -1485,7 +1526,7 @@ async function archiveSession(id, archived) {
  * 为什么要有它：页面看不全历史时必须**明确告诉用户**，否则他会以为更早的内容丢了。
  * 日志一个字都没删，只是这次没发给页面 —— 这句话要写在提示里。
  */
-function renderHistoryNote(win) {
+function renderHistoryNote(win, sessionIdOverride) {
   if (!historyNoteEl) return;
   if (!win || !win.truncated) {
     historyNoteEl.hidden = true;
@@ -1497,7 +1538,7 @@ function renderHistoryNote(win) {
   historyNoteEl.hidden = false;
   historyNoteEl.textContent =
     `为保持流畅，这里只加载了最近 ${kept} 轮（会话共 ${total} 轮）。` +
-    `更早的内容没有删除，完整日志在 sessions/${activeSessionId || "<会话id>"}.jsonl，` +
+    `更早的内容没有删除，完整日志在 sessions/${sessionIdOverride || activeSessionId || "<会话id>"}.jsonl，` +
     `也可以用 session_read 工具读。`;
   historyNoteEl.title = `已丢弃 ${win.droppedEvents ?? 0} 个事件的显示（原始 ${win.totalEvents ?? 0}）`;
 }
@@ -1526,6 +1567,10 @@ async function loadHistoryFor(id, { silent = false } = {}) {
 
 async function selectSession(id) {
   if (!id || id === activeSessionId) return;
+  if (staffView) {
+    toast("正在查看员工会话：先返回主会话再切换", "error");
+    return;
+  }
   if (running) {
     toast("运行中不能切换会话：先停止或等它结束", "error");
     return;
@@ -1820,9 +1865,53 @@ function routeAgentEvent(e) {
   return true;
 }
 
+/**
+ * 事件入口：先分流"员工"相关事件，再进主时间线渲染。
+ *
+ * 三种情况：
+ * 1. staff/changed：只刷新左侧员工区，不渲染；
+ * 2. 正在查看员工：只渲染该员工（含它名下的子代理）的事件，主时间线事件全部忽略；
+ * 3. 正常主会话：员工的事件**不进** leader 时间线（否则员工的工作会刷屏），只留一条汇报提示。
+ */
 function render(e) {
-  // 子代理的事件先路由到它自己的卡片：混进主时间线会分不清谁在干什么
-  if (e.agent && routeAgentEvent(e)) return;
+  if (e.type === "staff/changed") {
+    void loadStaff();
+    return;
+  }
+  // 任务板事件只更新右侧面板（不进对话时间线，否则每步都刷屏）
+  if (typeof e.type === "string" && e.type.startsWith("task/")) {
+    void loadTasks();
+    // 文本来自任务标题（task_create / 收件箱文件 / webhook）——外部可控，必须转义
+    if (e.type === "task/notice") sysline(esc(String(e.text ?? "")), "dim");
+    return;
+  }
+  // 触发层事件同样只更新面板
+  if (typeof e.type === "string" && e.type.startsWith("trigger/")) {
+    void loadTriggers();
+    if (e.type === "trigger/routed" || e.type === "trigger/ignored") {
+      void loadTasks();
+    }
+    return;
+  }
+  if (staffView) {
+    const name = String(e.agent || "");
+    if (!name) return;
+    if (name === staffView.id || name.startsWith(`${staffView.id}/`)) renderTimeline(e);
+    return;
+  }
+  const owner = String(e.agent || "").split("/")[0];
+  if (owner && staffIds.has(owner)) {
+    if (e.type === "staff/report") sysline(`员工 ${esc(String(e.name ?? owner))} 发来汇报（左侧点开可看）`, "ok");
+    return;
+  }
+  // 员工/子代理事件里的 agent 名本身来自模型或用户（staff_hire 的自由文本名）
+  renderTimeline(e);
+}
+
+function renderTimeline(e) {
+  // 子代理的事件先路由到它自己的卡片：混进主时间线会分不清谁在干什么。
+  // 员工查看模式下，事件带着"员工本人"的 agent 名（不是子代理），要当时间线渲染而不是卡片。
+  if (!staffView && e.agent && routeAgentEvent(e)) return;
   switch (e.type) {
     case "hello":
       return;
@@ -2199,17 +2288,37 @@ function render(e) {
 function setRunning(value) {
   running = value;
   syncRunBtn();
+  syncCompactBtn();
   stopBtn.disabled = !value;
   statusDot.className = "dot" + (value ? " running" : "");
-  if (compactBtn) compactBtn.disabled = value;
+  if (compactBtn) compactBtn.disabled = compacting;
+}
+
+/**
+ * 压缩按钮只在"正在压缩"时禁用。
+ *
+ * 之前的 bug/体验问题：运行中也把按钮置灰，但灰按钮点不了、也不告诉用户为什么，
+ * 只能看到"压缩"两个字点不动。现在运行中照样可点，点了给明确 toast；
+ * 真正禁用只发生在压缩请求进行中（避免重复提交）。
+ */
+function syncCompactBtn() {
+  if (!compactBtn) return;
+  compactBtn.disabled = compacting;
+  compactBtn.title = compacting
+    ? "正在压缩…"
+    : running
+      ? "运行中不可压缩：等这一轮结束或先停止（点一下会提示原因）"
+      : "手动压缩上下文：模型把旧消息摘要成检查点，surface 遮蔽旧节点；日志一条不删";
 }
 
 function syncRunBtn() {
   const canAnswer = pendingQuestions.size > 0;
-  runBtn.disabled = running && !canAnswer;
-  composerInput.placeholder = canAnswer
-    ? "直接输入 = 回答问题，Enter 发送"
-    : "输入任务，Enter 发送，Shift+Enter 换行（可以直接粘贴图片）";
+  runBtn.disabled = Boolean(staffView) || (running && !canAnswer);
+  composerInput.placeholder = staffView
+    ? `正在查看员工「${staffView.name}」的会话（只读）；点「返回主会话」继续对话`
+    : canAnswer
+      ? "直接输入 = 回答问题，Enter 发送"
+      : "输入任务，Enter 发送，Shift+Enter 换行（可以直接粘贴图片）";
 }
 
 function applyState(s) {
@@ -2232,16 +2341,16 @@ function applyState(s) {
   const b = s.breakdown || { system: 0, tools: 0, messages: 0 };
   $("mixLine").textContent = `system ${b.system} / tools ${b.tools} / msg ${b.messages}`;
 
-  const anchors = Array.isArray(s.anchors) ? s.anchors : [];
+  // 锚点面板只显示**仍然生效**的锚点：撤回后的记录留在日志里可审计，
+  // 但 Web 端不再显示"已撤回"残留（用户明确要求撤掉后看不到）。
+  const allAnchors = Array.isArray(s.anchors) ? s.anchors : [];
+  const anchors = allAnchors.filter((a) => !a.retracted);
   $("anchorCount").textContent = String(anchors.length);
   $("anchors").innerHTML =
     anchors.length === 0
       ? '<li class="empty">暂无</li>'
       : anchors
-          .map(
-            (a) =>
-              `<li class="${a.retracted ? "retracted" : "locked"}">${a.retracted ? "⊘ " : "🔒 "}${esc(a.content)}</li>`,
-          )
+          .map((a) => `<li class="locked">🔒 ${esc(a.content)}</li>`)
           .join("");
 
   renderPlan(s.planMode ?? { active: false });
@@ -2274,9 +2383,8 @@ function applyState(s) {
     setSessionLabels({});
   }
   if (!sendInFlight) setRunning(s.running === true);
-  // 按钮只按"是否在跑"禁用；没有活动会话时也让用户点 —— 点了给明确提示（toast），
-  // 比灰着一个按钮让人猜"为什么点不了"好。
-  if (compactBtn) compactBtn.disabled = running;
+  // 手动压缩只在"正在压缩"时禁用；运行中/无会话也允许点，点了给明确提示，而不是灰着一个按钮让人猜。
+  syncCompactBtn();
   $("ctxBadge").textContent = s.sessionMeta?.id ? "已载入" : "—";
 }
 
@@ -2297,9 +2405,10 @@ async function compactNowUI() {
     return;
   }
   const label = compactBtn ? compactBtn.textContent : "";
+  compacting = true;
   if (compactBtn) {
-    compactBtn.disabled = true;
     compactBtn.textContent = "压缩中…";
+    syncCompactBtn();
   }
   try {
     const r = await postJson("/api/compact", {});
@@ -2315,16 +2424,22 @@ async function compactNowUI() {
   } catch (err) {
     toast(`压缩失败：${err.message}`, "error");
   } finally {
-    if (compactBtn) {
-      compactBtn.textContent = label;
-      compactBtn.disabled = running;
-    }
+    compacting = false;
+    if (compactBtn) compactBtn.textContent = label;
+    syncCompactBtn();
   }
 }
 
 async function refreshState() {
   try {
     const s = await api("/api/state");
+    // 看门狗：/api/run 的请求若异常悬挂，sendInFlight 会把 running 永久钉死 → 压缩/停止按钮都没法用。
+    // 超过 30s 且服务端已空闲，就强制恢复本地状态（真实运行中时 server.running 仍为 true，会再被同步回去）。
+    if (sendInFlight && sendStartedAt > 0 && Date.now() - sendStartedAt > 30_000 && s.running !== true) {
+      sendInFlight = false;
+      sendStartedAt = 0;
+      setRunning(false);
+    }
     knownEpoch = Math.max(knownEpoch, Number(s.epoch ?? 0));
     // 活动会话变了（另一个标签页切换/清理）→ 跟上
     if (!replaying && !sendInFlight) {
@@ -2394,6 +2509,10 @@ function renderPendingImages() {
 async function send() {
   const task = composerInput.value.trim();
   if (!task) return;
+  if (staffView) {
+    toast(`正在查看员工「${staffView.name}」的会话（只读）；点「返回主会话」后再发消息`, "error");
+    return;
+  }
 
   // 有提问在等回答：输入框里这句话就是答案（详情见原实现的注释）
   if (pendingQuestions.size > 0) {
@@ -2416,26 +2535,35 @@ async function send() {
     return;
   }
 
-  // 运行中再发送 = 补充（steer），不是吞掉
+  // 运行中再发送 = 排队到下一轮（不打断当前执行）。
+  // 以前这里走 /api/steer，会把话插进当前轮的下一个 step，容易让模型中途换题；
+  // 现在单独排队，当前轮结束后宿主自动用这句话开下一轮。
   if (running) {
     composerInput.value = "";
     autosizeComposer();
     try {
-      const r = await fetch("/api/steer", {
+      const r = await fetch("/api/queue", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ task }),
+        body: JSON.stringify({
+          task,
+          policy: policySelect.value,
+          planMode: planArmed,
+          images: pendingImages.map((m) => m),
+        }),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) {
-        sysline(`补充失败：${esc(data.error ?? r.statusText)}`, "error");
+        sysline(`排队失败：${esc(data.error ?? r.statusText)}`, "error");
         composerInput.value = task;
         autosizeComposer();
       } else {
-        sysline(`已补充（原样记入日志，模型下一步看到）：${esc(task)}`, "dim");
+        sysline(`已排队到下一轮（当前执行结束后自动提交，位置 ${data.position ?? "?"}）：${esc(task.slice(0, 100))}`, "dim");
+        pendingImages.length = 0;
+        renderPendingImages();
       }
     } catch (err) {
-      sysline(`补充失败：${esc(err.message)}`, "error");
+      sysline(`排队失败：${esc(err.message)}`, "error");
       composerInput.value = task;
       autosizeComposer();
     }
@@ -2448,6 +2576,7 @@ async function send() {
   jumpBtn.classList.add("hidden");
   setRunning(true);
   sendInFlight = true;
+  sendStartedAt = Date.now();
 
   try {
     const images = pendingImages.map((m) => m);
@@ -2478,6 +2607,7 @@ async function send() {
     setRunning(false);
   } finally {
     sendInFlight = false;
+    sendStartedAt = 0;
     setRunning(running);
   }
 }
@@ -2622,9 +2752,208 @@ function wireUI() {
   });
 
   $("newSessionBtn").addEventListener("click", () => void newSession());
+  staffViewBack?.addEventListener("click", () => void exitStaffView());
   $("menuBtn").addEventListener("click", () => openDrawer($("sessionbar")));
   $("sideToggle").addEventListener("click", () => openDrawer($("sidePanel")));
   $("drawerBackdrop").addEventListener("click", closeDrawers);
+}
+
+// ─────────────────────── 长期员工（左侧） ───────────────────────
+
+async function loadStaff() {
+  try {
+    const data = await api("/api/staff");
+    staffEmployeesEnabled = data.enabled === true;
+    staffEmployees = Array.isArray(data.employees) ? data.employees : [];
+    staffIds = new Set(staffEmployees.map((e) => e.id));
+    renderStaff();
+  } catch {
+    // 老版本宿主没有 /api/staff：静默（功能不存在，不是错误）
+  }
+}
+
+function renderStaff() {
+  if (!staffSection) return;
+  // 有员工就显示（即使本宿主没启用 staff —— 员工可能是 CLI 里雇的，仍然可以只读查看历史）
+  const show = staffEmployees.length > 0;
+  staffSection.classList.toggle("hidden", !show);
+  if (!show) {
+    staffListEl.innerHTML = "";
+    return;
+  }
+  staffCountEl.textContent = String(staffEmployees.length);
+  staffListEl.innerHTML = staffEmployees
+    .map((e) => {
+      const active = staffView && staffView.id === e.id ? " active" : "";
+      const task = e.currentTask ? clampText(e.currentTask, 26) : e.status === "working" ? "工作中…" : "空闲";
+      const tip = `${e.name} · ${e.roleLabel} · ${e.status}${e.currentTask ? " · " + e.currentTask : ""}`;
+      return `<div class="staff-row${active}" data-id="${esc(e.id)}" title="${esc(tip)}">
+        <span class="staff-dot ${esc(e.status)}"></span>
+        <span class="staff-name">${esc(e.name)}</span>
+        <span class="staff-role">${esc(e.roleLabel)}</span>
+        <span class="staff-task">${esc(task)}</span>
+      </div>`;
+    })
+    .join("");
+  for (const row of staffListEl.querySelectorAll(".staff-row")) {
+    row.addEventListener("click", () => {
+      const emp = staffEmployees.find((x) => x.id === row.dataset.id);
+      if (emp) void viewStaff(emp);
+    });
+  }
+}
+
+/** 只读查看某个员工的独立会话：重放它的日志；**不改活动会话**。 */
+async function viewStaff(emp) {
+  if (running) {
+    toast("运行中先不要切换查看：等这一轮结束（或先停止）", "error");
+    return;
+  }
+  if (staffView && staffView.id === emp.id) return;
+  try {
+    const data = await api(`/api/sessions/history?id=${encodeURIComponent(emp.sessionId)}&turns=200`);
+    staffView = emp;
+    resetTranscript();
+    replayHistory(data.events || []);
+    renderHistoryNote(data.window, emp.sessionId);
+    showWelcome(stream.childElementCount === 0);
+    if (Number.isFinite(Number(data.frameSeq))) currentFrame = Math.max(currentFrame, Number(data.frameSeq));
+    staffViewBar?.classList.remove("hidden");
+    if (staffViewName) staffViewName.textContent = `${emp.name}（${emp.roleLabel}）`;
+    composerInput.disabled = true;
+    composerInput.placeholder = `正在查看员工「${emp.name}」的会话（只读）；点「返回主会话」继续对话`;
+    syncRunBtn();
+    renderStaff();
+  } catch (err) {
+    toast(`打开员工会话失败：${err.message}`, "error");
+  }
+}
+
+/** 返回 leader 主会话（重新拉它当前的活动会话，避免看到过期画面）。 */
+async function exitStaffView() {
+  if (!staffView) return;
+  staffView = null;
+  staffViewBar?.classList.add("hidden");
+  composerInput.disabled = false;
+  syncRunBtn();
+  renderStaff();
+  try {
+    const st = await api("/api/state");
+    const id = st.activeSessionId || st.sessionId;
+    if (id) await loadHistoryFor(id, { silent: true });
+    else {
+      resetTranscript();
+      showWelcome(true);
+    }
+  } catch {
+    /* 拉不到就保持原样；用户可以手动点会话列表 */
+  }
+}
+
+// ─────────────────────── 团队任务板（右侧） ───────────────────────
+
+const TASK_ICON = {
+  pending: "⏳",
+  claimed: "📥",
+  working: "🔨",
+  waiting_human: "🙋",
+  review: "🔍",
+  completed: "✅",
+  failed: "⚠️",
+  canceled: "🚫",
+  dead: "💀",
+};
+const TASK_ORDER = { working: 0, claimed: 1, review: 2, pending: 3, waiting_human: 4, failed: 5, dead: 6, completed: 7, canceled: 8 };
+
+async function loadTasks() {
+  try {
+    const data = await api("/api/tasks");
+    teamTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    renderTasks();
+  } catch {
+    // 老版本宿主没有 /api/tasks：静默
+  }
+}
+
+function renderTasks() {
+  if (!taskListEl) return;
+  const now = Date.now();
+  const active = teamTasks.filter((t) => !["completed", "canceled"].includes(t.status));
+  if (taskCountEl) taskCountEl.textContent = String(active.length);
+  const visible = teamTasks.filter((t) => {
+    if (dismissedTaskIds.has(t.id)) return false;
+    if (!["completed", "canceled"].includes(t.status)) return true;
+    const ts = Date.parse(t.completedAt ?? t.updatedAt ?? t.createdAt ?? "");
+    return Number.isFinite(ts) && now - ts < SIDE_RETENTION_MS;
+  });
+  const rows = [...visible].sort((a, b) => {
+    const oa = TASK_ORDER[a.status] ?? 9;
+    const ob = TASK_ORDER[b.status] ?? 9;
+    return oa - ob || a.priority - b.priority || String(a.createdAt).localeCompare(String(b.createdAt));
+  }).slice(0, 12);
+  taskListEl.innerHTML =
+    rows.length === 0
+      ? '<li class="empty">暂无（leader 会用 task_create 建任务）</li>'
+      : rows
+          .map((t) => {
+            const icon = TASK_ICON[t.status] ?? "•";
+            const owner = t.ownerName ? ` <span class="dim">→ ${esc(t.ownerName)}</span>` : "";
+            const attempts = t.attempts > 1 ? ` <span class="dim">(${t.attempts}/${t.maxAttempts})</span>` : "";
+            const deps = t.dependencies && t.dependencies.length > 0 ? ` <span class="dim">⟵ ${esc(t.dependencies.join(","))}</span>` : "";
+            return `<li class="${esc(t.status)}" title="${esc(t.title)} · ${esc(t.status)}">${icon} ${esc(clampText(t.title, 34))}${owner}${attempts}${deps}</li>`;
+          })
+          .join("");
+  taskListEl.scrollTop = 0;
+}
+
+// ─────────────────────── 触发层（右侧） ───────────────────────
+
+async function loadTriggers() {
+  try {
+    const data = await api("/api/triggers");
+    triggerEvents = Array.isArray(data.events) ? data.events : [];
+    renderTriggers();
+  } catch {
+    // 老版本宿主没有 /api/triggers：静默
+  }
+}
+
+function triggerLabel(e) {
+  const payload = e.payload;
+  if (payload && typeof payload === "object") {
+    const title = payload.title ?? (payload.task && typeof payload.task === "object" ? payload.task.title : undefined);
+    if (title) return clampText(String(title), 30);
+  }
+  if (typeof payload === "string") {
+    const first = payload.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? "";
+    return clampText(first.replace(/^#+\s*/, ""), 30);
+  }
+  return clampText(String(e.source), 20);
+}
+
+function renderTriggers() {
+  if (!triggerListEl) return;
+  const now = Date.now();
+  const active = triggerEvents.filter((e) => e.status === "new").length;
+  if (triggerCountEl) triggerCountEl.textContent = String(active);
+  const visible = triggerEvents.filter((e) => {
+    if (dismissedTriggerIds.has(e.id)) return false;
+    if (e.status === "new") return true;
+    const ts = Date.parse(e.receivedAt ?? e.at ?? "");
+    return Number.isFinite(ts) && now - ts < SIDE_RETENTION_MS;
+  });
+  const rows = visible.slice(0, 10);
+  triggerListEl.innerHTML =
+    rows.length === 0
+      ? '<li class="empty">暂无（sessions/inbox 投文件 / webhook / 定时器）</li>'
+      : rows
+          .map((e) => {
+            const icon = e.status === "routed" ? "✅" : e.status === "ignored" ? "⛔" : e.status === "failed" ? "⚠️" : "•";
+            const reason = e.reason ? ` <span class="dim">· ${esc(clampText(e.reason, 40))}</span>` : "";
+            const task = e.taskId ? ` <span class="dim">→ ${esc(e.taskId)}</span>` : "";
+            return `<li class="${esc(e.status)}" title="${esc(e.source)}/${esc(e.kind)} · ${esc(e.status)}${e.reason ? " · " + esc(e.reason) : ""}">${icon} ${esc(triggerLabel(e))}${task}${reason}</li>`;
+          })
+          .join("");
 }
 
 // ─────────────────────── SSE ───────────────────────
@@ -2712,8 +3041,30 @@ function wireHumanPresence() {
   }
 }
 
+function wireSidebarCleanup() {
+  $("todoClear")?.addEventListener("click", () => {
+    for (const t of lastTodos) {
+      if (String(t.status ?? "pending") === "completed") dismissedTodoCompleted.add(String(t.content ?? ""));
+    }
+    renderTodos(lastTodos);
+  });
+  $("taskClear")?.addEventListener("click", () => {
+    for (const t of teamTasks) {
+      if (["completed", "canceled"].includes(t.status)) dismissedTaskIds.add(t.id);
+    }
+    renderTasks();
+  });
+  $("triggerClear")?.addEventListener("click", () => {
+    for (const e of triggerEvents) {
+      if (e.status !== "new") dismissedTriggerIds.add(e.id);
+    }
+    renderTriggers();
+  });
+}
+
 async function boot() {
   wireUI();
+  wireSidebarCleanup();
   wireHumanPresence();
   setSessionLabels({});
   showWelcome(true);
@@ -2733,6 +3084,9 @@ async function boot() {
     applyState(state);
     if (!state.activeSessionId && !state.sessionId) showWelcome(true);
     void loadSessions();
+    void loadStaff();
+    void loadTasks();
+    void loadTriggers();
     connectEvents(currentFrame);
   } catch (err) {
     toast(`无法连接服务：${err.message}`, "error");
@@ -2740,6 +3094,11 @@ async function boot() {
   }
 
   setInterval(() => void refreshState(), 1500);
+  // 完成项按 10 分钟窗口自动消失；定期刷新让窗口到点的行及时退场。
+  setInterval(() => {
+    void loadTasks();
+    void loadTriggers();
+  }, 15_000);
 }
 
 void boot();

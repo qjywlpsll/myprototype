@@ -158,6 +158,8 @@ export interface DefaultRegistryOptions {
   /** 启动时加载用户 profile（默认 none） */
   shellProfile?: "none" | "user";
   cwd?: string;
+  /** 会话检索可见范围（长期员工只传自己的会话 id；不传=全部可见） */
+  sessionIds?: readonly string[];
 }
 
 export function defaultRegistry(opts: DefaultRegistryOptions = {}): ToolRegistry {
@@ -178,7 +180,12 @@ export function defaultRegistry(opts: DefaultRegistryOptions = {}): ToolRegistry
     );
     if (jobs) for (const tool of createJobTools(jobs)) reg.add(tool);
   }
-  // 历史会话检索：只读、无状态，CLI/Web 都可用
-  for (const tool of createSessionTools({ dir: opts.sessionsDir ?? SESSIONS_DIR })) reg.add(tool);
+  // 历史会话检索：只读、无状态，CLI/Web 都可用；员工可通过 sessionIds 收窄到自己的会话
+  for (const tool of createSessionTools({
+    dir: opts.sessionsDir ?? SESSIONS_DIR,
+    ...(opts.sessionIds ? { allowSessionIds: opts.sessionIds } : {}),
+  })) {
+    reg.add(tool);
+  }
   return reg;
 }

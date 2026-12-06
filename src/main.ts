@@ -21,6 +21,7 @@ import { DeepSeekLlm } from "./adapters/llm.ts";
 import { loadConfig } from "./adapters/config.ts";
 import { policyByName } from "./adapters/policy.ts";
 import { isTrustPolicy, normalizePolicyName } from "./core/policy-modes.ts";
+import { validateMode } from "./core/sandbox.ts";
 import { AutoApproveChannel, DenyAllChannel, StdinApprovalChannel } from "./adapters/approval.ts";
 import { StdinQuestionChannel } from "./adapters/question.ts";
 import { installProcessGuards } from "./adapters/fatal.ts";
@@ -59,6 +60,12 @@ import { setAttachmentStore } from "./tools/fs.ts";
 import type { ImageMeta } from "./domain/index.ts";
 import { createLspTool } from "./tools/lsp.ts";
 import { buildPreamble } from "./core/preamble.ts";
+import { StaffRuntime } from "./staff/runtime.ts";
+import { readRegistry } from "./staff/store.ts";
+import { TaskStore } from "./team/task-store.ts";
+import { TaskDispatcher } from "./team/dispatcher.ts";
+import { TriggerService } from "./triggers/service.ts";
+import { createTriggerTools } from "./triggers/tools.ts";
 import { markHumanActivity } from "./core/human-activity.ts";
 import { SESSIONS_DIR } from "./core/paths.ts";
 
@@ -89,16 +96,21 @@ async function main(): Promise<void> {
 
   if (args.list) {
     const all = Session.list();
+    // 员工的会话不进普通会话列表（它们是"员工的工作记录"，用 /staff 或 Web 左侧员工区看）
+    const staffSessions = new Set(readRegistry().employees.map((e) => e.sessionId));
+    const visible = all.filter((r) => !staffSessions.has(r.id));
+    const hiddenStaff = all.length - visible.length;
     // 默认只列顶层会话（和 Web 侧栏保持一致）；--all 连子代理会话一起列出来
-    const rows = args.all ? all : all.filter((r) => !r.parent && !(r.depth && r.depth > 0));
+    const rows = args.all ? visible : visible.filter((r) => !r.parent && !(r.depth && r.depth > 0));
     if (rows.length === 0) {
       stdout.write(dim("还没有会话。\n"));
       return;
     }
     if (!args.all) {
-      const hidden = all.length - rows.length;
+      const hidden = visible.length - rows.length;
       if (hidden > 0) stdout.write(dim(`（已隐藏 ${hidden} 个子代理会话，用 --list --all 查看）\n`));
     }
+    if (hiddenStaff > 0) stdout.write(dim(`（已隐藏 ${hiddenStaff} 个员工会话；/staff 查看员工）\n`));
     for (const r of rows) {
       // 子代理会话缩进 + 标出父会话，这样一眼能看出它是谁生的
       const isChild = Boolean(r.parent) || Boolean(r.depth && r.depth > 0);
@@ -128,9 +140,34 @@ async function main(): Promise<void> {
   }
   cfg.policy = policyName;
 
+  // 沙箱名同样必须显式可识别：它决定"写到哪里"，拼错一个字就等于换了边界。
+  // 以前只校验了 policy，`--sandbox workspace_wirte` 会被当成原始字符串一路传下去。
+  try {
+    cfg.sandboxMode = validateMode(args.sandbox ?? cfg.sandboxMode);
+  } catch (err) {
+    stdout.write(`无效沙箱：${args.sandbox ?? cfg.sandboxMode}——${(err as Error).message}\n`);
+    process.exit(1);
+  }
+
   // 完全信任是唯一会放开沙箱的一档：启动时就把后果摆在用户眼前，而不是等他写坏东西才发现。
   if (isTrustPolicy(cfg.policy)) {
     stdout.write(yellow("  ⚠ policy=trust（完全信任）：不弹审批、无路径围栏，本机任意路径可读/可写/可删改\n"));
+  }
+  // 员工是**无人值守**的：staff.policy=allow 意味着它们干活时不问人。
+  // 默认值保持 allow（改成 ask 会让员工永远等不到批准），但必须在启动时说出来 ——
+  // 员工权限：与主 agent 相同的**能力**（全写、全工具），会话隔离。
+  // 主会话的 policy 是"用户自己这一轮要不要被拦"，不传给员工。
+  if (cfg.staff.enabled) {
+    stdout.write(
+      dim(
+        `  员工权限：policy=${cfg.staff.policy} · 沙箱 ${cfg.sandboxMode}（与主会话同能力；仅会话隔离）\n`,
+      ),
+    );
+    if (cfg.staff.policy === "ask") {
+      stdout.write(
+        yellow("  ⚠ staff.policy=ask：员工无人值守，会一直等不到批准（建议 allow / readonly）\n"),
+      );
+    }
   }
 
   // ── 会话 ──
@@ -392,7 +429,7 @@ async function main(): Promise<void> {
     runtimeContext: cfg.runtimeContext,
     planModeStrict: cfg.planModeStrict,
     sandbox: {
-      mode: (args.sandbox as typeof cfg.sandboxMode | undefined) ?? cfg.sandboxMode,
+      mode: cfg.sandboxMode,
       workspaceRoot: cfg.cwd,
       additionalWritableRoots: cfg.additionalWritableRoots,
       shellSandbox: cfg.sandboxShell,
@@ -461,6 +498,9 @@ async function main(): Promise<void> {
               llm,
               model: cfg.model,
               dir: memoryDir,
+              role: "team",
+              autoL2: cfg.memoryAutoL2,
+              l2MinFacts: cfg.memoryL2MinFacts,
               emit: trace.emit,
             }).catch((err: unknown) => {
               stdout.write(dim(`  记忆蒸馏失败（不影响对话）：${err instanceof Error ? err.message : String(err)}\n`));
@@ -488,7 +528,7 @@ async function main(): Promise<void> {
     runtimeContext: cfg.runtimeContext,
     planModeStrict: cfg.planModeStrict,
     sandbox: {
-      mode: (args.sandbox as typeof cfg.sandboxMode | undefined) ?? cfg.sandboxMode,
+      mode: cfg.sandboxMode,
       workspaceRoot: cfg.cwd,
       additionalWritableRoots: cfg.additionalWritableRoots,
       shellSandbox: cfg.sandboxShell,
@@ -507,6 +547,91 @@ async function main(): Promise<void> {
   // 中途干预：给运行中的子代理追加消息 / 单独中止它
   registry.add(createSendMessageTool(hub));
   registry.add(createInterruptAgentTool(hub));
+
+  /**
+   * 长期员工（staff_*）：和子代理是两套东西。
+   *
+   * - 员工有独立会话/日志/记忆，跨轮存活；空闲时不烧 token；
+   * - 只有员工自己决定汇报（staff_report）时才给 leader 发消息，宿主不自动转发；
+   * - 默认关闭：cfg.staff.enabled=true（config.json 或 HARNESS_STAFF=1）才注册工具与纪律段。
+   */
+  // 团队任务库：和 staff 同开关（没有员工就没有 worker）。任务落 sessions/team/tasks/。
+  const taskStore = cfg.staff.enabled
+    ? new TaskStore({ emit: trace.emit, defaultLeaseMs: cfg.staff.leaseMs })
+    : undefined;
+
+  const staffRuntime = cfg.staff.enabled
+    ? new StaffRuntime({
+        cfg,
+        llm,
+        emit: trace.emit,
+        memoryDir,
+        maxMembers: cfg.staff.maxMembers,
+        reportMaxChars: cfg.staff.reportMaxChars,
+        ...(taskStore ? { taskStore } : {}),
+        deliverToLeader: (text, source) => {
+          // leader 正在跑：入队，下一个 preStep 领取（不打断当前轮）。
+          // 空闲：`deliver()` 会就地开一轮 —— 这是 loop 支持的路径，且它自己会判断 `running`，
+          // 不会和 REPL 的 `run()` 并发写同一条会话（并发时它只入队）。
+          //
+          // 之前这里是 `if (!agent.isRunning) return false`，消息只堆在 pendingReports 里，
+          // 而 CLI 的 REPL 一直阻塞在 rl.question()，根本没有消费点 —— 员工汇报等于石沉大海。
+          void agent
+            .deliver(text, source)
+            .then((reason) => {
+              if (!reason) return; // 已入队（leader 正在跑），下个 preStep 会领取
+              stdout.write(dim(`\n[员工汇报已送达 leader · ${reason.kind}]\n`));
+              printStats();
+            })
+            .catch((err: unknown) => {
+              stdout.write(paint("31", `  员工汇报唤醒 leader 失败：${err instanceof Error ? err.message : String(err)}\n`));
+            });
+          return true;
+        },
+      })
+    : undefined;
+  if (staffRuntime) {
+    for (const tool of staffRuntime.leaderTools()) registry.add(tool);
+  }
+  // 任务派发器：leader 只写任务，宿主负责把任务投给空闲员工（分层见 research/mod-plan/06）
+  const dispatcher =
+    staffRuntime && taskStore
+      ? new TaskDispatcher({
+          store: taskStore,
+          workers: staffRuntime.workerPool(),
+          emit: trace.emit,
+          notifyLeader: (text) => staffRuntime.queueLeaderNotice(text),
+          leaseMs: cfg.staff.leaseMs,
+          stallMs: cfg.staff.stallMs,
+          tickMs: cfg.staff.tickMs,
+          log: (line) => {
+            if (!args.quiet) stdout.write(dim(`  ${line}\n`));
+          },
+        })
+      : undefined;
+  if (dispatcher && staffRuntime) {
+    staffRuntime.setDispatcher(dispatcher);
+    dispatcher.start();
+  }
+  // 触发层（阶段 A）：文件投递箱 / webhook / 定时器 → 任务板 → 派发器 → 员工。
+  const triggerService =
+    cfg.triggers.enabled && taskStore && staffRuntime
+      ? new TriggerService({
+          taskStore,
+          kick: () => dispatcher?.kick(),
+          emit: trace.emit,
+          maxEventsPerMinute: cfg.triggers.maxEventsPerMinute,
+          pollMs: cfg.triggers.pollMs,
+          timerTickMs: cfg.triggers.timerTickMs,
+          log: (line) => {
+            if (!args.quiet) stdout.write(dim(`  ${line}\n`));
+          },
+        })
+      : undefined;
+  if (triggerService) {
+    triggerService.start();
+    for (const tool of createTriggerTools(triggerService)) registry.add(tool);
+  }
 
   /**
    * workflow 的执行前闸门：**用户必须先知道要跑多少、烧多少**。
@@ -613,6 +738,10 @@ async function main(): Promise<void> {
     const onSigint = () => controller.abort("用户中断（Ctrl+C）");
     process.once("SIGINT", onSigint);
     agent.setSignal(controller.signal);
+    // leader 空闲期间员工汇报可能积压：本轮开始前先塞进去（preload 不额外开轮，避免并发写同一会话）
+    if (staffRuntime) {
+      for (const report of staffRuntime.takePendingReports()) agent.preloadDelivery(report, "staff");
+    }
     let reason;
     try {
       // 有 goal 时由 driver 接管：首轮是用户提示，之后按"仍 active + 已武装 + 有轮次"自动续行。
@@ -645,10 +774,26 @@ async function main(): Promise<void> {
       stdout.write(dim(`  父级已收轮，等待 ${hub.activeCount} 个子代理…\n`));
       await hub.idle();
     }
+    // 员工是长期成员：CLI 会话结束前等它们把当前一轮跑完，避免留下半截日志。
+    if (staffRuntime) {
+      const busy = staffRuntime.list().filter((e) => e.status === "working").length;
+      if (busy > 0) {
+        stdout.write(dim(`  等待 ${busy} 个员工完成当前轮…\n`));
+        await staffRuntime.idle();
+      }
+    }
   };
 
   // --plan：以计划模式开始（只读调研 → 提交计划待批准）
   if (args.plan && cfg.planMode) appendPlanMode(session, { active: true });
+
+  /** 员工在 leader 收轮之后才送达的汇报：打印出来，别让它在进程退出时丢掉。 */
+  const flushStaffReports = () => {
+    if (!staffRuntime) return;
+    for (const report of staffRuntime.takePendingReports()) {
+      stdout.write(dim(`\n[员工汇报 · 未转达给 leader]\n${report}\n`));
+    }
+  };
 
   // ── 一次性 ──
   if (args.prompt) {
@@ -656,6 +801,9 @@ async function main(): Promise<void> {
     try {
       await run(args.prompt);
     } finally {
+      flushStaffReports();
+      dispatcher?.stop();
+      triggerService?.stop();
       (approvals as StdinApprovalChannel).close?.();
       questions?.close();
       await Promise.all(mcp.clients.map((c) => c.close().catch(() => {})));
@@ -697,6 +845,9 @@ async function main(): Promise<void> {
         case "exit":
         case "quit":
           rl.close();
+          dispatcher?.stop();
+          triggerService?.stop();
+          flushStaffReports();
           (approvals as StdinApprovalChannel).close?.();
           questions?.close();
           printStats();
@@ -797,9 +948,149 @@ async function main(): Promise<void> {
           else for (const a of list) stdout.write(`  ${bold(a.name)} ${dim(a.running ? "running" : "inactive")}\n`);
           continue;
         }
-        case "sessions":
-          for (const r of Session.list()) stdout.write(`  ${cyan(r.id)} ${dim(r.updatedAt)} ${r.preview}\n`);
+        case "staff": {
+          if (!staffRuntime) {
+            stdout.write(dim('  员工未启用：config.json 里设置 "staff": {"enabled": true}，或 HARNESS_STAFF=1\n'));
+            continue;
+          }
+          const sub = rest[0] ?? "";
+          if (!sub || sub === "list") {
+            const rows = staffRuntime.list();
+            if (rows.length === 0) {
+              stdout.write(dim("  还没有员工（/staff hire <名字> <角色> [第一件事]）\n"));
+            } else {
+              for (const e of rows) {
+                stdout.write(
+                  `  ${bold(e.name)} ${dim(`(${e.id} · ${e.roleLabel} · ${e.status})`)}` +
+                    `${e.currentTask ? dim(`  ${e.currentTask}`) : ""}\n`,
+                );
+              }
+            }
+            continue;
+          }
+          if (sub === "hire") {
+            const [name, role, ...brief] = rest.slice(1);
+            if (!name || !role) {
+              stdout.write(dim("  用法：/staff hire <名字> <角色> [第一件事]（角色：research/dev/general/explore/plan/sales）\n"));
+              continue;
+            }
+            const r = staffRuntime.hire({ name, role, ...(brief.length > 0 ? { brief: brief.join(" ") } : {}) });
+            stdout.write(
+              r.ok
+                ? green(`  已雇佣 ${r.employee.name}（${r.employee.roleLabel} · 会话 ${r.employee.sessionId}）\n`)
+                : paint("31", `  雇佣失败：${r.error}\n`),
+            );
+            continue;
+          }
+          if (sub === "say" || sub === "msg") {
+            const [name, ...text] = rest.slice(1);
+            if (!name || text.length === 0) {
+              stdout.write(dim("  用法：/staff say <名字> <任务>\n"));
+              continue;
+            }
+            const r = staffRuntime.send(name, text.join(" "));
+            stdout.write(r.ok ? green(`  ${r.message}\n`) : paint("31", `  ${r.message}\n`));
+            continue;
+          }
+          if (sub === "fire" || sub === "retire") {
+            const name = rest[1];
+            if (!name) {
+              stdout.write(dim("  用法：/staff fire <名字>\n"));
+              continue;
+            }
+            const r = staffRuntime.retire(name);
+            stdout.write(r.ok ? green(`  ${r.message}\n`) : paint("31", `  ${r.message}\n`));
+            continue;
+          }
+          stdout.write(dim("  用法：/staff [list|hire|say|fire] …\n"));
           continue;
+        }
+        case "tasks": {
+          if (!taskStore) {
+            stdout.write(dim('  任务板未启用：需要 config.json 的 "staff": {"enabled": true}\n'));
+            continue;
+          }
+          const rows = taskStore.list();
+          if (rows.length === 0) {
+            stdout.write(dim("  任务板是空的（leader 会用 task_create 写任务）\n"));
+          } else {
+            for (const t of rows.slice(0, 30)) {
+              const icon =
+                t.status === "completed" ? "✅" : t.status === "working" ? "🔨" : t.status === "dead" ? "💀" : t.status === "pending" ? "⏳" : "•";
+              stdout.write(
+                `  ${icon} ${bold(t.id)} ${dim(`[${t.status}]`)} ${t.title}` +
+                  `${t.ownerName ? dim(` → ${t.ownerName}`) : ""}${t.attempts > 0 ? dim(` (${t.attempts}/${t.maxAttempts})`) : ""}\n`,
+              );
+            }
+          }
+          continue;
+        }
+        case "triggers": {
+          if (!triggerService) {
+            stdout.write(dim('  触发层未启用：需要 staff.enabled=true 且 triggers.enabled=true\n'));
+            continue;
+          }
+          const events = triggerService.listEvents(15);
+          const timers = triggerService.listTimers();
+          stdout.write(`  ${bold("定时生产者")} ${dim(`${timers.length} 个`)}\n`);
+          for (const t of timers) {
+            stdout.write(`    ${t.enabled ? "⏰" : "⏸"} ${t.id} ${t.title} ${dim(`next=${t.nextAt} fired=${t.firedCount}`)}\n`);
+          }
+          stdout.write(`  ${bold("最近触发")} ${dim(`${events.length} 条`)}\n`);
+          for (const e of events) {
+            const icon = e.status === "routed" ? "✅" : e.status === "ignored" ? "⛔" : e.status === "failed" ? "⚠️" : "•";
+            stdout.write(
+              `    ${icon} ${e.id} ${dim(`[${e.status}]`)} ${e.source}/${e.kind} ${e.receivedAt.slice(11, 19)}` +
+                `${e.taskId ? dim(` → ${e.taskId}`) : ""}${e.reason ? dim(` · ${e.reason}`) : ""}\n`,
+            );
+          }
+          continue;
+        }
+        case "chapter": {
+          const id = rest[0];
+          if (!id) {
+            stdout.write(dim("  用法：/chapter <旧会话 id>（从旧会话 handoff 开新章节，旧会话不删）\n"));
+            continue;
+          }
+          try {
+            const old = Session.load(id);
+            const chapter = Session.createChapter(old);
+            stdout.write(
+              `  已创建章节 ${bold(chapter.id)}（chapterOf=${id}，${chapter.logLength} 条事件）。\n` +
+                dim(`  可继续用 /archive ${id} 归档旧章节的封存段。\n`),
+            );
+          } catch (err) {
+            stdout.write(`  创建章节失败：${err instanceof Error ? err.message : String(err)}\n`);
+          }
+          continue;
+        }
+        case "archive": {
+          const id = rest[0];
+          if (!id) {
+            stdout.write(dim("  用法：/archive <会话 id>（把该会话已封存段 gzip 冷归档）\n"));
+            continue;
+          }
+          try {
+            const session = Session.load(id);
+            const before = session.segmentManifest.segments.length;
+            const result = session.archiveSegments();
+            stdout.write(
+              `  已归档 ${bold(id)}：${result.archived}/${before} 段，` +
+                `${Math.round(result.bytesBefore / 1024)}KB → ${Math.round(result.bytesAfter / 1024)}KB\n`,
+            );
+          } catch (err) {
+            stdout.write(`  归档失败：${err instanceof Error ? err.message : String(err)}\n`);
+          }
+          continue;
+        }
+        case "sessions": {
+          const staffSessions = new Set(readRegistry().employees.map((e) => e.sessionId));
+          for (const r of Session.list()) {
+            if (staffSessions.has(r.id)) continue;
+            stdout.write(`  ${cyan(r.id)} ${dim(r.updatedAt)} ${r.preview}\n`);
+          }
+          continue;
+        }
         case "policy":
           if (rest[0]) {
             const next = normalizePolicyName(rest[0]);

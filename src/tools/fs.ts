@@ -16,8 +16,11 @@ const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 /**
  * 附件存储由装配层注入（fs 工具是模块级单例，拿不到 agent 的配置）。
  * 没注入 = 这个部署不支持图片，read_file 遇到图片会明确报错，而不是按二进制拒绝。
+ *
+ * `dir` 只用于沙箱写边界检查：把图片落盘**是一次写**，不能因为它在 read_file 里
+ * 就绕过 read-only / workspace-write。
  */
-let attachmentStore: { save(bytes: Buffer, options?: { source?: string }): ImageMeta; maxBytes?: number } | undefined;
+let attachmentStore: { save(bytes: Buffer, options?: { source?: string }): ImageMeta; maxBytes?: number; dir?: string } | undefined;
 export function setAttachmentStore(store: typeof attachmentStore): void {
   attachmentStore = store;
 }
@@ -99,6 +102,26 @@ export const readFileTool: Tool = {
         };
       }
       try {
+        // read_file 落盘图片 = 一次写。沙箱（read-only / workspace-write）必须覆盖它，
+        // 否则"只读工具"会变成写入任意 .png 的通道（附件目录在 sessions/ 下，也可能在工作区外）。
+        if (ctx.sandbox && attachmentStore.dir) {
+          const denied = checkWrite(
+            {
+              mode: ctx.sandbox.mode,
+              workspaceRoot: ctx.sandbox.workspaceRoot,
+              additionalWritableRoots: ctx.sandbox.additionalWritableRoots,
+              shellSandbox: ctx.sandbox.shellSandbox,
+            },
+            path.join(attachmentStore.dir, "_probe.png"),
+          );
+          if (denied) {
+            return {
+              content: `${sandboxDenialMarker(ctx.sandbox.mode)} 无法把图片写入附件目录：${denied}\n` +
+                `（图片不会按文本读；要么放宽沙箱，要么用 list_dir/grep 定位。）`,
+              isError: true,
+            };
+          }
+        }
         const meta = attachmentStore.save(fs.readFileSync(abs), { source: path.relative(ctx.cwd, abs).split(path.sep).join("/") });
         return {
           content:
@@ -205,7 +228,9 @@ export const editFileTool: Tool = {
     if (count > 1 && input.replace_all !== true) {
       return { content: `错误：old_string 出现了 ${count} 次，不唯一。请扩大上下文使其唯一，或传 replace_all=true。`, isError: true };
     }
-    const updated = input.replace_all === true ? original.split(oldS).join(newS) : original.replace(oldS, newS);
+    // 第二参必须是函数：字符串形式的替换会展开 `$&` / `$'` / `$1` 这类模式，
+    // 于是"替换成含 $& 的新内容"会静默多插一份原文。
+    const updated = input.replace_all === true ? original.split(oldS).join(newS) : original.replace(oldS, () => newS);
     try {
       fs.writeFileSync(abs, updated, "utf8");
     } catch (err) {

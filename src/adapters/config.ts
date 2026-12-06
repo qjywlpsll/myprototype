@@ -6,6 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { PROJECT_ROOT, SESSIONS_DIR } from "../core/paths.ts";
 import { normalizeThresholds } from "../core/repeat-guard.ts";
+import { normalizePolicyName } from "../core/policy-modes.ts";
+import { SANDBOX_MODES } from "../core/sandbox.ts";
 import type { McpServerConfig } from "../mcp/client.ts";
 import type { LspServerConfig } from "../lsp/client.ts";
 
@@ -142,13 +144,29 @@ export interface Config {
   memoryDir: string;
   /** L3 身份画像注入上限（字符）；超出的部分不注入，避免画像无限膨胀。 */
   memoryL3MaxChars: number;
-  /** 压缩发生时是否自动蒸馏 L1 原子记忆（候选池，待审）。默认 false，先手跑一段再开。 */
+  /** 压缩发生时是否自动蒸馏 L1 原子记忆（先进候选池，达到重复阈值才自动转正）。默认 true。 */
   memoryDistillOnCompact: boolean;
-  /** 沙箱模式（对齐 DSH：默认 read-only）。 */
+  /** L1 写完后是否自动合成/更新 L2 场景记忆（按 client 聚合，够阈值才调模型）。默认 true。 */
+  memoryAutoL2: boolean;
+  /** 新 L2 场景至少需要多少条未吸收 L1 事实（默认 3，最小 2）；已有场景阈值为 max(2, 该值-1)。 */
+  memoryL2MinFacts: number;
+  /**
+   * 沙箱模式：**默认 workspace-write**（工作区内可写）。
+   *
+   * 默认值从 `read-only` 改为 `workspace-write`：用户的诉求是"主会话和员工默认能干活"，
+   * 只读是**用户自己**临时切换的模式（`--sandbox read-only`），不是员工的默认。
+   * 子代理的能力不跟着它走——那由创建时的 `sandbox` 授予决定（见 README）。
+   */
   sandboxMode: "read-only" | "workspace-write" | "danger-full-access";
   /** 额外可写目录（workspace-write 下） */
   additionalWritableRoots: string[];
-  /** shell 是否必须沙箱；false = 显式选择非沙箱 shell（DSH 挂 bash-local 的选择） */
+  /**
+   * shell 是否必须沙箱。
+   *
+   * **默认 false**：原生 Windows 没有零依赖沙箱后端，`true` 会让 `run_shell` 直接
+   * `SANDBOX_UNAVAILABLE`（"员工不能干活"）。默认改成"审批即边界"（等价 DSH 的 bash-local）。
+   * Linux/macOS 想要真隔离请显式设 `true`（bwrap / sandbox-exec）。
+   */
   sandboxShell: boolean;
   /**
    * 浏览器操作（1.6）：对齐 DSH —— 不自己实现，接一个浏览器 MCP 提供方（Playwright MCP）。
@@ -181,6 +199,53 @@ export interface Config {
   contextBudget: number;
   /** 工具策略名：readonly / ask / allow / trust（默认 ask；trust 会强制把沙箱抬到 danger-full-access） */
   policy: string;
+  /**
+   * 长期员工（staff_*）：主 agent 可以雇佣/销毁的持久成员。
+   *
+   * 员工与一次性子代理的区别：有自己的会话、日志、长期记忆，空闲时不烧 token，
+   * 只有收到消息才醒来；用户可以在 Web 左侧查看它的完整过程。
+   */
+  staff: {
+    /** 总开关（默认 false：打开才注册 staff_* 工具与员工纪律段） */
+    enabled: boolean;
+    /**
+     * 员工执行策略，默认 `allow`（员工无人值守，`ask` 会让它们永远等不到批准）。
+     *
+     * **不继承主会话的 `policy`**：`policy` 是"用户自己这一轮要不要被拦"，
+     * 主会话用 `readonly` 只是想安静地看看，不代表员工要被禁用写能力。
+     * 员工权限 = 与主 agent 相同的**能力**（全写）；想单独收紧就显式写这里。
+     */
+    policy: string;
+    /** 员工策略是否继承自主 agent（已废弃：员工不再继承 policy，恒为 undefined） */
+    policyInherited?: boolean;
+    /** 员工人数上限（0 = 不限；用户要求由 leader 自行决定，默认不限） */
+    maxMembers: number;
+    /** 每个员工最多同时开几个子代理 */
+    maxParallelSubagents: number;
+    /** 员工回报给 leader 的正文上限（字符，0 = 不限） */
+    reportMaxChars: number;
+    /** 任务租约（毫秒）：派发后多久没续租/没 ack 视为超时 */
+    leaseMs: number;
+    /** 停滞判定（毫秒）：员工在跑但这么久没有进度注记 → 回收并中断 */
+    stallMs: number;
+    /** 派发器兜底对账间隔（毫秒，只做文件对账，不产生模型调用） */
+    tickMs: number;
+  };
+  /**
+   * 触发层（阶段 A）：文件投递箱 / webhook / 定时器 → 任务板。
+   * 默认开启（但只有 staff.enabled 时才有任务板可写）。
+   */
+  triggers: {
+    enabled: boolean;
+    /** webhook 鉴权 token；空 = 拒绝所有 webhook（安全默认） */
+    webhookToken: string;
+    /** 每分钟最多处理多少条新触发（防刷） */
+    maxEventsPerMinute: number;
+    /** 投递箱兜底扫描间隔（毫秒） */
+    pollMs: number;
+    /** 定时器 tick（毫秒） */
+    timerTickMs: number;
+  };
   cwd: string;
 }
 
@@ -262,10 +327,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     memory: true,
     memoryDir: "",
     memoryL3MaxChars: 1200,
-    memoryDistillOnCompact: false,
-    sandboxMode: "read-only",
+    memoryDistillOnCompact: true,
+    memoryAutoL2: true,
+    memoryL2MinFacts: 3,
+    sandboxMode: "workspace-write",
     additionalWritableRoots: [],
-    sandboxShell: true,
+    sandboxShell: false,
     browserUse: {
       enabled: false,
       provider: "playwright",
@@ -284,6 +351,23 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     workflowTimeoutMs: 600_000,
     contextBudget: 1_000_000,
     policy: "ask",
+    staff: {
+      enabled: false,
+      policy: "allow",
+      maxMembers: 0,
+      maxParallelSubagents: 3,
+      reportMaxChars: 4000,
+      leaseMs: 15 * 60_000,
+      stallMs: 22.5 * 60_000,
+      tickMs: 60_000,
+    },
+    triggers: {
+      enabled: true,
+      webhookToken: "",
+      maxEventsPerMinute: 30,
+      pollMs: 5000,
+      timerTickMs: 10_000,
+    },
     cwd: process.cwd(),
     ...file,
     ...(env.HARNESS_BASE_URL ? { baseUrl: env.HARNESS_BASE_URL } : {}),
@@ -353,6 +437,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     ...(env.HARNESS_MEMORY_DISTILL_ON_COMPACT !== undefined
       ? { memoryDistillOnCompact: !/^(0|false|off|no)$/i.test(env.HARNESS_MEMORY_DISTILL_ON_COMPACT.trim()) }
       : {}),
+    ...(env.HARNESS_MEMORY_AUTO_L2 !== undefined
+      ? { memoryAutoL2: !/^(0|false|off|no)$/i.test(env.HARNESS_MEMORY_AUTO_L2.trim()) }
+      : {}),
+    ...(env.HARNESS_MEMORY_L2_MIN_FACTS ? { memoryL2MinFacts: Number(env.HARNESS_MEMORY_L2_MIN_FACTS) } : {}),
     ...(env.HARNESS_GOAL !== undefined
       ? { goal: !/^(0|false|off|no)$/i.test(env.HARNESS_GOAL.trim()) }
       : {}),
@@ -402,6 +490,66 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     ...overrides,
   };
 
+  // staff 是嵌套对象：config.json 里的部分字段不能把默认值整块覆盖掉，
+  // 所以在合并后重新做一次浅合并（env 再覆盖）。
+  // 员工：默认 `allow`，**不继承**主会话的 policy（理由见 Config.staff.policy 注释）。
+  // `policyInherited` 保留字段以兼容旧调用点，恒为 false。
+  merged.staff = {
+    enabled: false,
+    policy: "allow",
+    maxMembers: 0,
+    maxParallelSubagents: 3,
+    reportMaxChars: 4000,
+    leaseMs: 15 * 60_000,
+    stallMs: 22.5 * 60_000,
+    tickMs: 60_000,
+    ...(file.staff ?? {}),
+  };
+  if (env.HARNESS_STAFF !== undefined) {
+    merged.staff = { ...merged.staff, enabled: !/^(0|false|off|no)$/i.test(env.HARNESS_STAFF.trim()) };
+  }
+  if (env.HARNESS_STAFF_POLICY) merged.staff = { ...merged.staff, policy: env.HARNESS_STAFF_POLICY.trim() };
+  if (env.HARNESS_STAFF_MAX) merged.staff = { ...merged.staff, maxMembers: Number(env.HARNESS_STAFF_MAX) };
+  if (env.HARNESS_STAFF_REPORT_CHARS) {
+    merged.staff = { ...merged.staff, reportMaxChars: Number(env.HARNESS_STAFF_REPORT_CHARS) };
+  }
+  if (!Number.isInteger(merged.staff.maxMembers) || merged.staff.maxMembers < 0) {
+    throw new Error(`staff.maxMembers 必须是 >=0 的整数（0=不限），收到 ${String(merged.staff.maxMembers)}`);
+  }
+  // triggers 同样是嵌套对象：先合并默认值，再让文件/env 覆盖
+  merged.triggers = {
+    enabled: true,
+    webhookToken: "",
+    maxEventsPerMinute: 30,
+    pollMs: 5000,
+    timerTickMs: 10_000,
+    ...(file.triggers ?? {}),
+  };
+  if (env.HARNESS_TRIGGERS !== undefined) {
+    merged.triggers = { ...merged.triggers, enabled: !/^(0|false|off|no)$/i.test(env.HARNESS_TRIGGERS.trim()) };
+  }
+  if (env.HARNESS_TRIGGER_TOKEN) merged.triggers = { ...merged.triggers, webhookToken: env.HARNESS_TRIGGER_TOKEN.trim() };
+  if (env.HARNESS_TRIGGER_MAX_PER_MIN) {
+    merged.triggers = { ...merged.triggers, maxEventsPerMinute: Number(env.HARNESS_TRIGGER_MAX_PER_MIN) };
+  }
+  if (env.HARNESS_TRIGGER_POLL_MS) merged.triggers = { ...merged.triggers, pollMs: Number(env.HARNESS_TRIGGER_POLL_MS) };
+  if (env.HARNESS_TRIGGER_TIMER_TICK_MS) {
+    merged.triggers = { ...merged.triggers, timerTickMs: Number(env.HARNESS_TRIGGER_TIMER_TICK_MS) };
+  }
+  for (const key of ["maxEventsPerMinute", "pollMs", "timerTickMs"] as const) {
+    if (!Number.isInteger(merged.triggers[key]) || merged.triggers[key] <= 0) {
+      throw new Error(`triggers.${key} 必须是正整数，收到 ${String(merged.triggers[key])}`);
+    }
+  }
+  if (!Number.isInteger(merged.staff.reportMaxChars) || merged.staff.reportMaxChars < 0) {
+    throw new Error(`staff.reportMaxChars 必须是 >=0 的整数，收到 ${String(merged.staff.reportMaxChars)}`);
+  }
+  for (const key of ["leaseMs", "stallMs", "tickMs"] as const) {
+    if (!Number.isInteger(merged.staff[key]) || merged.staff[key] <= 0) {
+      throw new Error(`staff.${key} 必须是正整数（毫秒），收到 ${String(merged.staff[key])}`);
+    }
+  }
+
   if (!merged.apiKey) {
     throw new Error("缺少 apiKey：请在 config.json 里填写，或设置 HARNESS_API_KEY");
   }
@@ -426,6 +574,24 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   }
   if (!Number.isInteger(merged.memoryL3MaxChars) || merged.memoryL3MaxChars < 100) {
     throw new Error(`memoryL3MaxChars 必须是 >=100 的整数，收到 ${String(merged.memoryL3MaxChars)}`);
+  }
+  if (!Number.isInteger(merged.memoryL2MinFacts) || merged.memoryL2MinFacts < 2) {
+    throw new Error(`memoryL2MinFacts 必须是 >=2 的整数，收到 ${String(merged.memoryL2MinFacts)}`);
+  }
+  // 策略名与沙箱名都在这里统一校验：这两个是**边界词汇**，拼错了必须启动即炸，
+  // 不能等到某个调用点按 `default → allowAll` / 未知模式静默回退（那叫一次静默提权）。
+  if (!normalizePolicyName(merged.policy)) {
+    throw new Error(`policy 不合法（只能是 readonly / ask / allow / trust），收到 ${String(merged.policy)}`);
+  }
+  if (!normalizePolicyName(merged.staff.policy)) {
+    throw new Error(
+      `staff.policy 不合法（只能是 readonly / ask / allow / trust），收到 ${String(merged.staff.policy)}`,
+    );
+  }
+  if (!SANDBOX_MODES.includes(merged.sandboxMode)) {
+    throw new Error(
+      `sandboxMode 不合法（只能是 ${SANDBOX_MODES.join(" / ")}），收到 ${String(merged.sandboxMode)}`,
+    );
   }
   merged.cwd = path.resolve(merged.cwd);
   return merged;

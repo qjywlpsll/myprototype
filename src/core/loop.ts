@@ -13,7 +13,7 @@
  * 组装上下文、过策略检查点、派发工具、判断还欠不欠一次请求。
  */
 
-import { compact, estimateMessages, COMPACTION_INSTRUCTION } from "./compaction.ts";
+import { compact, estimateMessages, COMPACTION_INSTRUCTION, asPlainTextMessages } from "./compaction.ts";
 import { pruneToolResults } from "./prune.ts";
 import { TokenMeter } from "./token-meter.ts";
 import { newId } from "./id.ts";
@@ -40,6 +40,7 @@ import type { AssembledPrompt, SystemPromptRegistry } from "./system-prompt.ts";
 import type { RetryGiveUpInfo, RetryPolicy, RetryScheduledInfo } from "./retry.ts";
 import type { Session } from "./session.ts";
 import type {
+  AgentKind,
   ApprovalChannel,
   Block,
   Emit,
@@ -140,10 +141,19 @@ export interface AgentOptions {
     shadowedSeqs: number[];
     regions: number;
   }) => void;
-  /** 父级 agent id（子代理身份段位用）。 */
+  /** 父级 agent id（子代理/员工身份段位用）。 */
   parentId?: string;
   /** 委派深度，根为 0。 */
   depth?: number;
+  /**
+   * 身份类别（lead / member / subagent）。缺省按 depth 推断：0=lead，>0=subagent。
+   * 长期员工必须显式传 `member`，否则会被渲染成一次性子代理的身份。
+   */
+  kind?: AgentKind;
+  /** 员工显示名（中文名可以直接放这里；内部路径/记忆用 slug）。 */
+  displayName?: string;
+  /** 员工角色显示名（如"研究员"/"开发"）。 */
+  roleLabel?: string;
   /** 中止信号：取消时循环在下一个边界停下，不再发起新的模型请求或工具调用。 */
   signal?: AbortSignal;
 }
@@ -161,8 +171,14 @@ export interface TurnStats {
 
 export class Agent {
   readonly id: string;
-  /** 委派深度：根是 0，它派出来的子代理是 1。 */
+  /** 委派深度：根是 0，它派出来的子代理是 1；长期员工固定为 1。 */
   readonly depth: number;
+  /** 身份类别（lead / member / subagent）：身份段与分工纪律按它分支，不再只看 depth。 */
+  readonly kind: AgentKind;
+  /** 员工显示名（中文名在这里；路径/记忆/工具前缀用 id 对应的 slug）。 */
+  readonly displayName?: string;
+  /** 员工角色显示名（如"研究员"）。 */
+  readonly roleLabel?: string;
   readonly session: Session;
   stats: TurnStats = {
     turns: 0,
@@ -228,6 +244,13 @@ export class Agent {
   private step = 0;
   /** 上一次成功压缩时的日志长度，用于防止"压不下去就每步都压"的抖动 */
   private lastCompactionLogLength = -1;
+  /**
+   * 自上次成功压缩以来经过的轮数（滚动压缩的计时器）。
+   * 默认没有任何人读它；只有 `HARNESS_COMPACT_ROLLING_TURNS > 0` 时才影响触发。
+   */
+  private turnsSinceCompaction = 0;
+  /** 上一次**尝试**滚动压缩的轮次：同一轮只试一次，避免每步都到期把上下文反复剁碎。 */
+  private lastRollingCompactTurn = -1;
   /** 当前是否有一轮正在跑（用于 deliver 判断"排队"还是"直接开新一轮"）。 */
   private running = false;
   /** 本轮开始时的日志长度 = fork 的截点（不含进行中的这一轮）。 */
@@ -236,6 +259,9 @@ export class Agent {
   constructor(opts: AgentOptions) {
     this.id = opts.id;
     this.depth = opts.depth ?? 0;
+    this.kind = opts.kind ?? ((opts.depth ?? 0) > 0 ? "subagent" : "lead");
+    this.displayName = opts.displayName;
+    this.roleLabel = opts.roleLabel;
     this.session = opts.session;
     this.llm = opts.llm;
     this.registry = opts.registry;
@@ -335,6 +361,18 @@ export class Agent {
   /** 本次调用的生效沙箱模式（策略覆盖 > 会话日志覆盖 > 部署默认）。 */
   private effectiveSandboxMode(): import("./sandbox.ts").SandboxMode {
     return sandboxModeForPolicy(this.policyName, this.session.log, this.sandboxConfig.mode);
+  }
+
+  /**
+   * 当前**生效**的沙箱配置（只读）。
+   *
+   * 用途有两个，都是"授予"的判据：
+   *   1. **委派**：子代理能做什么由启动它的 agent 决定，而"能授予多少"不能超过自己
+   *      （`read-only` 的父级授予不了 `workspace-write`，见 `narrowerMode`）；
+   *   2. **装配**：员工与主 agent 同权限，宿主据此给员工同一份配置。
+   */
+  get effectiveSandbox(): import("./sandbox.ts").SandboxConfig {
+    return { ...this.sandboxConfig, mode: this.effectiveSandboxMode() };
   }
 
   /** 构造给工具用的沙箱上下文（含升权审批；只对本次调用生效）。 */
@@ -476,6 +514,8 @@ export class Agent {
   private async turnOnce(): Promise<TurnEndReason> {
     const turn = ++this.turn;
     this.stats.turns++;
+    // 滚动压缩的计时：距离上次成功压缩过了几轮（没开滚动压缩时只是个没人读的计数器）
+    this.turnsSinceCompaction++;
     // fork 截点：本轮之前的日志长度。子代理只继承到这里。
     this.turnStartSeq = this.session.logLength;
     // 轮次边界是**事实**，落一条非 surface 事件：
@@ -747,7 +787,20 @@ export class Agent {
       policy: this.policyName,
       model: this.reqCfg.model,
       tools: this.registry.list(),
-      agent: { id: this.id, depth: this.depth, ...(this.parentId ? { parentId: this.parentId } : {}) },
+      agent: {
+        id: this.id,
+        depth: this.depth,
+        kind: this.kind,
+        ...(this.parentId ? { parentId: this.parentId } : {}),
+        ...(this.displayName ? { name: this.displayName } : {}),
+        ...(this.roleLabel ? { roleLabel: this.roleLabel } : {}),
+      },
+      // 压缩/剪枝不是工具，但会改变提示词里"上下文纪律"那一段；缺省视为都开，
+      // 这里传真实配置，让 `HARNESS_COMPACT_THRESHOLD=0` / `HARNESS_PRUNE_THRESHOLD=0` 时该段正确消失。
+      features: {
+        compaction: this.compactThreshold > 0,
+        pruneResults: this.pruneThreshold > 0,
+      },
     });
   }
 
@@ -1200,12 +1253,45 @@ ${escalationHintMarker("tool call")}`,
     return 1;
   }
 
+  /**
+   * 滚动压缩是否到期。返回配置的 K（到期）或 0（不到期/关闭）。
+   *
+   * 为什么需要它：阈值压缩只在"上下文快满"时才动手。长任务里可能出现
+   * "一直活着但每轮都不够满"的会话 —— 历史越滚越长，检查点永远不刷新。
+   * 滚动压缩按轮数定期把历史收成检查点，让"压缩"从被动救火变成主动维护。
+   *
+   * 安全边界（都是刻意的）：
+   *   - 默认关闭（`COMPACT_ROLLING_TURNS = 0`），不设 env 时行为与旧版完全一致；
+   *   - 显式关掉压缩（`compactThreshold <= 0`）时滚动也不生效，不偷偷压；
+   *   - 同一轮只尝试一次：否则这一步压完、下一步又到期，会把上下文反复剁碎；
+   *   - 失败/跳过也重置计时：历史还不够长时不会每轮都试一次。
+   *
+   * 配置走 env `HARNESS_COMPACT_ROLLING_TURNS`（不扩展 config 类型）。
+   */
+  private rollingCompactDue(): number {
+    if (this.compactThreshold <= 0) return 0;
+    const everyTurns = resolveCompactRollingTurns();
+    if (everyTurns <= 0) return 0;
+    if (this.turnsSinceCompaction < everyTurns) return 0;
+    if (this.lastRollingCompactTurn === this.turn) return 0;
+    // 先打标记：这一轮已尝试过（即便后面 compact() 判定区间不足，也不在同轮重试）
+    this.lastRollingCompactTurn = this.turn;
+    return everyTurns;
+  }
+
   private async maybeCompact(): Promise<void> {
     const trigger = this.contextBudget * this.compactThreshold;
+    // 阈值 <= 0 = 显式关闭压缩（`HARNESS_COMPACT_THRESHOLD=0`，系统提示词里 features.compaction
+    // 也按这个口径判断）。**滚动压缩不许偷偷打开它** —— "功能关掉"和"压力还没到"是两回事。
+    if (trigger <= 0) return;
     // 压力 = 工具 schema + 消息预测，与上次实测取大（实测是下界，保证不漏压）
     const tools = this.registry.list();
     let tokens = this.meter.pressure(this.session.deriveMessages(), tools);
-    if (tokens < trigger) return;
+    // 滚动压缩（P1）：压力没到阈值也允许按"每 K 轮"主动压一次。
+    // 默认关闭；阈值压缩的原有路径完全不受影响。返回 0 = 未到期。
+    const rollingTurns = this.rollingCompactDue();
+    const rolling = rollingTurns > 0;
+    if (tokens < trigger && !rolling) return;
 
     // ── ① 先做确定性剪枝：不花模型钱，效果往往一刀就够 ──
     if (this.pruneThreshold > 0) {
@@ -1231,7 +1317,8 @@ ${escalationHintMarker("tool call")}`,
         this.emit("notice", { level: "info", message: `剪枝后上下文 ≈${after} tokens` });
         tokens = after;
         // 剪枝之后已经降下来了，就不必再花一次模型调用去摘要
-        if (tokens < trigger) return;
+        // （滚动压缩到期时仍然要压：它的目的就是"定期把历史收成检查点"，与压力无关）
+        if (tokens < trigger && !rolling) return;
       }
     }
 
@@ -1239,14 +1326,18 @@ ${escalationHintMarker("tool call")}`,
     //    否则会每步都压一次，却因为保留区本身超预算而永远压不下去。
     if (this.session.logLength === this.lastCompactionLogLength) {
       this.emit("notice", { level: "warn", message: "上下文仍超阈值，但自上次压缩后没有新增内容，跳过重复压缩" });
+      // 滚动压缩的这次"到期"就算用掉了：没有新内容，下一轮 K 轮后再说
+      if (rolling) this.turnsSinceCompaction = 0;
       return;
     }
 
-    // ── ③ 还是超阈值，才走模型摘要 ──
+    // ── ③ 还是超阈值（或滚动到期），才走模型摘要 ──
     const keepLast = this.adaptiveKeepLast(trigger);
     this.emit("notice", {
       level: "info",
-      message: `上下文 ≈${tokens} tokens，超过阈值 ${Math.round(trigger)}，开始压缩（保留 ${keepLast} 个节点）`,
+      message: rolling
+        ? `滚动压缩到期（每 ${rollingTurns} 轮一次），上下文 ≈${tokens} tokens，开始压缩（保留 ${keepLast} 个节点）`
+        : `上下文 ≈${tokens} tokens，超过阈值 ${Math.round(trigger)}，开始压缩（保留 ${keepLast} 个节点）`,
     });
 
     const result = await compact(this.session, {
@@ -1256,7 +1347,8 @@ ${escalationHintMarker("tool call")}`,
         const text = await this.llm.complete({
           model: this.reqCfg.model,
           system: COMPACTION_INSTRUCTION,
-          messages: region,
+          // 纯文本转录：避免把 tool_use 发给 DeepSeek 时触发 thinking 回传校验（400）
+          messages: asPlainTextMessages(region),
           maxTokens: 4096,
         });
         if (!text.trim()) throw new Error("摘要模型返回空内容");
@@ -1266,6 +1358,8 @@ ${escalationHintMarker("tool call")}`,
 
     if (result.compacted) {
       this.stats.compactions++;
+      // 任何一次成功压缩（阈值触发的或滚动触发的）都重置滚动计时
+      this.turnsSinceCompaction = 0;
       // 压缩后系统提示词必须**重建**：
       // 旧的 system 消息可能已经被压掉，投影会回落到第 0 号节点那份最初提示词
       // （工具自带说明会静默消失，还没有任何报错）。官方 DSH 的对应机制是
@@ -1303,10 +1397,37 @@ ${escalationHintMarker("tool call")}`,
         }
       }
     } else {
-      this.emit("notice", { level: "warn", message: `压缩跳过：${result.reason}` });
+      // 滚动触发的这次尝试也算一个周期：否则历史还不够长时会每轮都试一次、每次都只报"跳过"
+      if (rolling) this.turnsSinceCompaction = 0;
+      this.emit("notice", {
+        level: "warn",
+        message: `${rolling ? "滚动压缩" : "压缩"}跳过：${result.reason}`,
+      });
     }
   }
 }
+// ─────────────────────── 滚动压缩配置（env，不改 config 类型） ───────────────────────
+
+/**
+ * 滚动压缩的默认间隔（轮）：0 = 关闭。
+ *
+ * 打开方式：`HARNESS_COMPACT_ROLLING_TURNS=8` —— 每 8 轮至少尝试压缩一次。
+ * 默认关是刻意的：压缩要花一次模型调用、且会改变上下文形状，不设 env 时
+ * 必须与旧版行为**完全一致**（既有阈值压缩路径不受影响）。
+ */
+export const COMPACT_ROLLING_TURNS = 0;
+
+type EnvLike = Record<string, string | undefined>;
+
+/** 读取滚动压缩间隔（轮）；未设置 / 非法 / 负数一律回落到默认（关闭）。 */
+export function resolveCompactRollingTurns(env: EnvLike = process.env): number {
+  const raw = env.HARNESS_COMPACT_ROLLING_TURNS;
+  if (raw === undefined || raw.trim() === "") return COMPACT_ROLLING_TURNS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return COMPACT_ROLLING_TURNS;
+  return Math.floor(n);
+}
+
 // ─────────────────────── 截断/中止辅助 ───────────────────────
 
 /** 请求被截断时，给未执行的工具调用合成的那条结果。 */

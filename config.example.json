@@ -1,5 +1,28 @@
 {
   "baseUrl": "https://api.deepseek.com/anthropic",
   "apiKey": "sk-your-key-here",
-  "model": "deepseek-flash"
+  "model": "deepseek-flash",
+  "memory": true,
+  "memoryDistillOnCompact": true,
+  "memoryAutoL2": true,
+  "memoryL2MinFacts": 3,
+  "sandboxMode": "workspace-write",
+  "sandboxShell": false,
+  "staff": {
+    "enabled": false,
+    "_comment_policy": "员工默认 allow（无人值守）。员工与主会话同能力（全写+shell），角色只影响提示词。",
+    "maxMembers": 0,
+    "maxParallelSubagents": 3,
+    "reportMaxChars": 4000,
+    "leaseMs": 900000,
+    "stallMs": 1350000,
+    "tickMs": 60000
+  },
+  "triggers": {
+    "enabled": true,
+    "webhookToken": "",
+    "maxEventsPerMinute": 30,
+    "pollMs": 5000,
+    "timerTickMs": 10000
+  }
 }

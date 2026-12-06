@@ -301,6 +301,16 @@ function formatRun(
   if (verdict.note) notes.push(`[注：${verdict.note}]`);
   if (result.restarted) notes.push("这条命令执行前 shell 已重启：之前的 cd / 变量都没有了");
   if (result.overflow) notes.push("输出过长：捕获缓冲溢出，中间部分已丢弃");
+  // 超时是最容易被"原样重试"浪费掉的失败：再跑一模一样的命令只会再等一分钟。
+  // 明确告诉模型换哪三条路，而不是让它自己摸索。
+  if (result.timedOut) {
+    notes.push(
+      "超时后**不要原样重试同一条命令**（会再等一轮超时）。换一条路：\n" +
+        "  1. 加非交互参数（`-y` / `--no-input` / `CI=1` / `--yes`），避免卡在交互提示；\n" +
+        "  2. 用 `run_in_background: true` 起后台任务，再用 job_output 增量看输出；\n" +
+        "  3. 或者换更轻的命令（例如只查单个文件/单项数据），把范围缩小再跑。",
+    );
+  }
 
   // 长输出落盘：给模型一条能再读的路径，而不是把中间挖掉
   const spilled = spillOutput(result.output, { cwd: opts.cwd });

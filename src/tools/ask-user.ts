@@ -167,11 +167,26 @@ export function validateOptions(
 /** 跳过某题时附带的说明：只给模型看，投影读它没坏处。 */
 const SKIP_NOTE = "selected 为空且没有 custom 的题 = 用户看过后跳过了这一题：不带它继续，不要再问，也不要把跳过当成许可。";
 
+/**
+ * 答案的**权限含义**声明。
+ *
+ * `ask_user` 是"模型问人"——人和模型在这里是**合作**关系；审批是"系统问人"，
+ * 人给的是**授权**。两者在日志里都是"用户的字"，模型很容易把"用户答了"读成
+ * "用户准了"。所以答案载荷里固定带一句边界声明：
+ *   - 它是**信息/偏好**，不是对任何具体动作的批准；
+ *   - 要动手（改文件、跑命令、联网、越界）仍要过 policy 的审批检查点。
+ *
+ * 写进内容而不是只写进工具描述：提示词会被压缩/遗忘，工具结果在历史里。
+ */
+const NOT_AUTHORIZATION =
+  "注意：用户回答的是**问题**（信息/偏好），不是对任何具体动作的授权。" +
+  "要改文件、执行命令、访问网络或越界访问，仍然要走审批检查点，不要在回答里自行推断「用户已同意」。";
+
 /** 渲染成功答案（结构化 JSON + 一句 note）。 */
 export function formatAnswers(answers: AnswerItem[]): string {
   const skipped = answers.filter((a) => a.selected.length === 0 && !a.custom).map((a) => a.id);
-  const payload: Record<string, unknown> = { answers };
-  if (skipped.length > 0) payload.note = SKIP_NOTE;
+  const payload: Record<string, unknown> = { kind: "answers", answers, note: NOT_AUTHORIZATION };
+  if (skipped.length > 0) payload.skip_note = SKIP_NOTE;
   return JSON.stringify(payload);
 }
 

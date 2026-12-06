@@ -10,9 +10,32 @@
  */
 
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { SESSIONS_DIR } from "./paths.ts";
 import type { Block, Message } from "../domain/index.ts";
+import { foldQuestions } from "./question-state.ts";
+import { BLOB_THRESHOLD_CHARS, readBlob, saveBlob } from "./blob-store.ts";
+import {
+  DEFAULT_SEGMENT_MAX_BYTES,
+  DEFAULT_SEGMENT_MAX_EVENTS,
+  fileSha256,
+  isSealedSegmentName,
+  readEventLines,
+  readEventLinesStrict,
+  readManifest,
+  segmentFileName,
+  sealActiveFile,
+  sessionActivePath,
+  sessionLedgerPath,
+  sessionLogPaths,
+  sessionManifestPath,
+  writeManifest,
+  archiveSealedSegments,
+  type CompactionLedgerRecord,
+  type SegmentInfo,
+  type SegmentManifest,
+} from "./session-storage.ts";
 
 // ═══════════════════════════ 事件 ═══════════════════════════
 
@@ -24,7 +47,30 @@ export interface SessionEvent {
   seq: number;
   type: string;
   data: Record<string, unknown>;
+  /** 事件发生时间（真源必须带；旧日志加载时会在内存里补近似值） */
+  at?: string;
+  /** 全局稳定事件身份：<sessionId>:<segmentId>:<seq> */
+  eventId?: string;
+  /** 所属日志段（从 1 开始） */
+  segmentId?: number;
+  /** 事件自校验（新写入事件才有；旧迁移事件没有） */
+  checksum?: string;
   surfaceOp?: SurfaceOp;
+}
+
+/** 事件自校验：保持字段顺序稳定；加载时发现"合法 JSON 但内容被改"的位翻转。 */
+function sessionEventChecksum(event: SessionEvent): string {
+  const { checksum: _checksum, ...rest } = event;
+  return crypto.createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 24);
+}
+
+export interface SessionOptions {
+  /** 测试/特殊场景可注入时钟 */
+  clock?: () => Date;
+  /** 单段最大事件数（默认 5000） */
+  segmentMaxEvents?: number;
+  /** 单段最大字节（默认 64MiB） */
+  segmentMaxBytes?: number;
 }
 
 const SURFACE_TYPES = new Set([
@@ -35,6 +81,8 @@ const SURFACE_TYPES = new Set([
   "developer/message",
   /** 约束锚点：一旦写入就受保护，压缩永远绕不过去 */
   "anchor/message",
+  /** 跨段交接：封段时写进新段的第一条可见消息，投影从新段开始也不丢摘要/锚点/任务 */
+  "segment/handoff",
 ]);
 
 /** 只有这类事件天然受保护（system 头另有位置规则）。 */
@@ -168,6 +216,8 @@ export interface SessionMeta {
   model: string;
   cwd: string;
   createdAt: string;
+  /** 章节化（Continue-As-New 等价物）：本章从哪条会话续出来 */
+  chapterOf?: string;
 }
 
 export interface AppendResult {
@@ -190,15 +240,40 @@ export class Session {
   private readonly filePath?: string;
   /** 本进程最后一次落盘后的文件字节数：写入前用它发现"另一个进程也写过这条会话"。 */
   private persistedBytes = 0;
+  /** 当前活动段的字节数（封段阈值用） */
+  private activeBytes = 0;
+  /** 当前活动段 id（从 1 开始） */
+  private _segmentId = 1;
+  /** 当前活动段起始 seq */
+  private _segmentStartSeq = 0;
+  /** 已封存段（升序） */
+  private sealed: SegmentInfo[] = [];
+  /** 正在封段/写交接，防止递归 */
+  private rotating = false;
+  private readonly clock: () => Date;
+  private readonly segmentMaxEvents: number;
+  private readonly segmentMaxBytes: number;
+  /** 压缩台账缓存（读日志派生；写文件在 recordCompaction） */
+  private ledgerCache?: CompactionLedgerRecord[];
   /** 已被撤回的锚点 seq。由 anchor/retract 事件驱动，随日志重放恢复。 */
   private readonly retracted = new Set<number>();
 
   onAppend?: (e: SessionEvent, shadowed: number[]) => void;
 
-  private constructor(meta: SessionMeta, filePath?: string) {
+  private constructor(
+    meta: SessionMeta,
+    filePath?: string,
+    options: SessionOptions = {},
+    sealed: SegmentInfo[] = [],
+  ) {
     this.meta = meta;
     this.id = meta.id;
     this.filePath = filePath;
+    this.clock = options.clock ?? (() => new Date());
+    this.segmentMaxEvents = Math.max(2, options.segmentMaxEvents ?? DEFAULT_SEGMENT_MAX_EVENTS);
+    this.segmentMaxBytes = Math.max(1024, options.segmentMaxBytes ?? DEFAULT_SEGMENT_MAX_BYTES);
+    this.sealed = [...sealed];
+    this._segmentId = (this.sealed.at(-1)?.segmentId ?? 0) + 1;
   }
 
   // ─────────────────────── 创建 / 恢复 ───────────────────────
@@ -206,6 +281,7 @@ export class Session {
   static create(
     meta: { model: string; cwd: string; id?: string; parent?: string; depth?: number },
     persist = true,
+    options: SessionOptions = {},
   ): Session {
     const id = meta.id ?? `s_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
     const full: SessionMeta = {
@@ -216,7 +292,7 @@ export class Session {
       ...(meta.parent ? { parent: meta.parent } : {}),
       ...(meta.depth !== undefined ? { depth: meta.depth } : {}),
     };
-    const s = new Session(full, persist ? path.join(SESSIONS_DIR, `${id}.jsonl`) : undefined);
+    const s = new Session(full, persist ? sessionActivePath(id) : undefined, options);
     s.append("session/created", { meta: full });
     return s;
   }
@@ -227,10 +303,54 @@ export class Session {
    * 只取 [0, untilSeq)：也就是**已完成的轮次**，不含父级当前进行中的那一轮。
    * 这就是工具描述里那句 "it does not see the current in-flight turn" 的代码形态。
    */
-  static forkFrom(meta: SessionMeta, events: readonly SessionEvent[], persist = false): Session {
-    const s = new Session(meta, persist ? path.join(SESSIONS_DIR, `${meta.id}.jsonl`) : undefined);
-    for (const e of events) s.loadEvent(e);
-    return s;
+  static forkFrom(
+    meta: SessionMeta,
+    events: readonly SessionEvent[],
+    persist = false,
+    options: SessionOptions = {},
+  ): Session {
+    if (!persist) {
+      const s = new Session(meta, undefined, options);
+      for (const e of events) {
+        s.loadEvent({
+          ...e,
+          segmentId: 1,
+          eventId: `${meta.id}:1:${e.seq}`,
+          at: e.at ?? s.clock().toISOString(),
+        });
+      }
+      return s;
+    }
+
+    // 持久化 fork：不能只把父前缀放内存——否则子文件从父 seq 开始写、没有
+    // session/created，Session.load/listSessions 都读不到（真实残留文件问题）。
+    // 这里把父前缀复制成一份完整子日志：seq 保持不变，首条 meta 换成子 meta，
+    // eventId/checksum 重算；父前缀的 replace 引用 seq 不变，仍有效。
+    if (events[0]?.type !== "session/created") {
+      throw new Error("forkFrom(persist=true) 要求父前缀以 session/created 开始");
+    }
+    const lines: string[] = [];
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]!;
+      const data = i === 0 ? { ...e.data, meta } : e.data;
+      const copy: SessionEvent = {
+        ...e,
+        seq: i,
+        segmentId: 1,
+        eventId: `${meta.id}:1:${i}`,
+        at: e.at ?? new Date().toISOString(),
+        data,
+      };
+      delete copy.checksum;
+      copy.checksum = sessionEventChecksum(copy);
+      lines.push(JSON.stringify(copy));
+    }
+    const file = sessionActivePath(meta.id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, lines.join("\n") + "\n", "utf8");
+    fs.renameSync(tmp, file);
+    return Session.load(meta.id, options);
   }
 
   /**
@@ -244,20 +364,137 @@ export class Session {
    * 需要补写的地方只有一个语义点："本进程即将继续写这条会话"
    * （CLI --resume / Web 起新的一轮），见 repairInterruptedTail 的调用点。
    */
-  static load(id: string): Session {
-    const file = path.join(SESSIONS_DIR, `${id}.jsonl`);
-    if (!fs.existsSync(file)) throw new Error(`会话不存在：${id}`);
-    const lines = fs.readFileSync(file, "utf8").split("\n").filter((l) => l.trim());
-    if (lines.length === 0) throw new Error(`会话为空：${id}`);
-    const first = JSON.parse(lines[0]) as SessionEvent;
-    const meta = first.data.meta as SessionMeta;
-    const s = new Session(meta, file);
-    for (const line of lines) {
-      const e = JSON.parse(line) as SessionEvent;
-      s.loadEvent(e);
+  static load(id: string, options: SessionOptions = {}): Session {
+    const manifestFile = sessionManifestPath(id);
+    const manifestExists = fs.existsSync(manifestFile);
+    const manifest = readManifest(id);
+    if (manifestExists && !manifest) {
+      throw new Error(`会话 ${id} 的段清单损坏（${path.basename(manifestFile)}），拒绝加载以免静默丢历史。`);
     }
-    s.persistedBytes = fs.statSync(file).size;
+    const sealed = [...(manifest?.segments ?? [])];
+    const pending = manifest?.pending;
+    if (pending && fs.existsSync(path.join(SESSIONS_DIR, pending.file))) {
+      // 封段进行中崩溃：rename 已成功但 final manifest 没写；把 pending 当作已封存段加载。
+      if (!sealed.some((s) => s.segmentId === pending.segmentId)) sealed.push(pending);
+      sealed.sort((a, b) => a.segmentId - b.segmentId);
+    }
+
+    // 清单一致性：segmentId/seq 必须连续、无重复；缺段/孤儿段都必须明确报错。
+    for (let i = 0; i < sealed.length; i++) {
+      const seg = sealed[i]!;
+      if (i === 0 && seg.startSeq !== 0) {
+        throw new Error(`会话 ${id} 段清单不连续：第 1 段应从 seq 0 开始，实际 ${seg.startSeq}`);
+      }
+      if (i > 0) {
+        const prev = sealed[i - 1]!;
+        if (seg.segmentId !== prev.segmentId + 1) {
+          throw new Error(`会话 ${id} 段清单损坏：segmentId ${prev.segmentId} 后出现 ${seg.segmentId}`);
+        }
+        if (seg.startSeq !== prev.endSeq + 1) {
+          throw new Error(
+            `会话 ${id} 段清单不连续：第 ${seg.segmentId} 段应从 seq ${prev.endSeq + 1} 开始，实际 ${seg.startSeq}`,
+          );
+        }
+      }
+      const file = path.join(SESSIONS_DIR, seg.archiveFile ?? seg.file);
+      if (!fs.existsSync(file)) {
+        throw new Error(
+          `会话 ${id} 的第 ${seg.segmentId} 段缺失（期望 ${seg.file}${seg.archiveFile ? ` / ${seg.archiveFile}` : ""}）。` +
+            "请从备份恢复，或确认是否误删了封存段；不允许静默跳过。",
+        );
+      }
+    }
+    if (manifest) {
+      // 目录里有 manifest 未登记的封存段 → 说明清单与磁盘不一致，不能装作没看见
+      const known = new Set([...sealed.map((s) => s.file), ...(manifest.pending ? [manifest.pending.file] : [])]);
+      for (const name of fs.readdirSync(SESSIONS_DIR)) {
+        if (name.startsWith(`${id}.seg-`) && isSealedSegmentName(name) && !known.has(name)) {
+          throw new Error(`会话 ${id} 存在未登记的封存段 ${name}（manifest 与磁盘不一致）。`);
+        }
+      }
+    }
+
+    const active = sessionActivePath(id);
+    const files = sealed
+      .map((s) => path.join(SESSIONS_DIR, s.archiveFile ?? s.file))
+      .concat(fs.existsSync(active) ? [active] : []);
+    if (files.length === 0) throw new Error(`会话不存在：${id}`);
+
+    // 先校验封存段 sha256，再解析任何一行：坏块必须在“读 meta/投影”之前被抓住。
+    for (const seg of sealed) {
+      if (!seg.sha256) continue;
+      const actual = fileSha256(path.join(SESSIONS_DIR, seg.archiveFile ?? seg.file));
+      if (actual !== seg.sha256) {
+        throw new Error(
+          `会话 ${id} 的第 ${seg.segmentId} 段校验失败（sha256 ${actual.slice(0, 12)}… != ${seg.sha256.slice(0, 12)}…）。` +
+            "该段可能已损坏；请从备份恢复这一本书，其他段不要连带重写。",
+        );
+      }
+    }
+
+    const firstLines = readEventLinesStrict(files[0]!);
+    if (firstLines.length === 0) throw new Error(`会话为空：${id}`);
+    const meta = firstLines[0]!.data.meta as SessionMeta | undefined;
+    if (!meta?.id) {
+      throw new Error(`会话 ${id} 的首段缺少 session/created 元数据；首段可能缺失或损坏，拒绝加载。`);
+    }
+    const s = new Session(meta, active, options, sealed);
+
+    // 已封存段：严格恢复（sha256 已在上面统一校验过）
+    for (const seg of sealed) {
+      const file = path.join(SESSIONS_DIR, seg.archiveFile ?? seg.file);
+      for (const raw of readEventLinesStrict(file)) {
+        s.loadEvent(s.normalizeEvent(raw as SessionEvent, seg.segmentId, seg.endAt));
+      }
+    }
+
+    // 活动段：seq 继续；旧日志（无 manifest）也走这里，segmentId=1
+    const activeSegmentId = (sealed.at(-1)?.segmentId ?? 0) + 1;
+    s._segmentId = activeSegmentId;
+    s._segmentStartSeq = s.events.length;
+    let activeBytes = 0;
+    if (fs.existsSync(active)) {
+      activeBytes = fs.statSync(active).size;
+      const fallbackAt = new Date(fs.statSync(active).mtimeMs).toISOString();
+      for (const raw of readEventLinesStrict(active)) {
+        s.loadEvent(s.normalizeEvent(raw as SessionEvent, activeSegmentId, fallbackAt));
+      }
+    }
+    s.persistedBytes = activeBytes;
+    s.activeBytes = activeBytes;
+
+    // 最后的完整性检查：seq 必须连续（缺行/重复都拒绝，避免后续 append 写出重复 seq）
+    for (let i = 0; i < s.events.length; i++) {
+      if (s.events[i]!.seq !== i) {
+        throw new Error(`会话 ${id} 事件 seq 不连续：索引 ${i} 处是 seq ${s.events[i]!.seq}，拒绝加载。`);
+      }
+    }
     return s;
+  }
+
+  /** 旧事件（没有 at/eventId/segmentId）加载时在内存里补齐；磁盘上不改旧行。 */
+  private normalizeEvent(event: SessionEvent, segmentId: number, fallbackAt: string): SessionEvent {
+    const data = event.data ?? {};
+    const fromData = [data.at, data.createdAt, data.timestamp, data.updatedAt].find(
+      (v): v is string => typeof v === "string" && Number.isFinite(Date.parse(v)),
+    );
+    const at = typeof event.at === "string" && Number.isFinite(Date.parse(event.at)) ? event.at : fromData ?? fallbackAt;
+    const normalized: SessionEvent = {
+      ...event,
+      at,
+      eventId: typeof event.eventId === "string" && event.eventId.length > 0 ? event.eventId : `${this.id}:${segmentId}:${event.seq}`,
+      segmentId: typeof event.segmentId === "number" ? event.segmentId : segmentId,
+    };
+    if (typeof normalized.checksum === "string" && normalized.checksum.length > 0) {
+      const actual = sessionEventChecksum(normalized);
+      if (actual !== normalized.checksum) {
+        throw new Error(
+          `会话 ${this.id} 事件 seq=${normalized.seq} 自校验失败（checksum ${actual.slice(0, 8)}… != ${normalized.checksum.slice(0, 8)}…）。` +
+            "该段可能被修改/损坏；请从备份恢复。",
+        );
+      }
+    }
+    return normalized;
   }
 
   /**
@@ -322,38 +559,58 @@ export class Session {
     depth?: number;
   }> {
     if (!fs.existsSync(SESSIONS_DIR)) return [];
-    return fs
+    const names = fs
       .readdirSync(SESSIONS_DIR)
-      .filter((f) => f.endsWith(".jsonl"))
-      .map((f) => {
-        const full = path.join(SESSIONS_DIR, f);
-        try {
-          const lines = fs.readFileSync(full, "utf8").split("\n").filter((l) => l.trim());
-          const meta = (JSON.parse(lines[0]) as SessionEvent).data.meta as SessionMeta;
-          let preview = "";
-          for (const line of lines) {
-            const e = JSON.parse(line) as SessionEvent;
-            if (e.type === "user/message") {
-              const m = e.data.message as Message;
-              preview = m.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join(" ");
-              break;
+      .filter((f) => f.endsWith(".jsonl") && !isSealedSegmentName(f));
+    const rows: Array<NonNullable<ReturnType<typeof Session.list>[number]>> = [];
+    for (const name of names) {
+      const id = name.slice(0, -".jsonl".length);
+      const files = sessionLogPaths(id);
+      if (files.length === 0) continue;
+      try {
+        let meta: SessionMeta | undefined;
+        let preview = "";
+        let events = 0;
+        let updatedAt = 0;
+        for (const file of files) {
+          const stat = fs.statSync(file);
+          updatedAt = Math.max(updatedAt, stat.mtimeMs);
+          const lines = readEventLines(file);
+          events += lines.length;
+          if (!meta) {
+            const m = lines[0]?.data.meta as SessionMeta | undefined;
+            if (m?.id) meta = m;
+          }
+          if (!preview) {
+            for (const raw of lines) {
+              if (raw.type !== "user/message") continue;
+              const msg = raw.data.message as Message | undefined;
+              const text = (msg?.content ?? [])
+                .filter((b) => b.type === "text")
+                .map((b) => (b as { text: string }).text)
+                .join(" ");
+              if (text) {
+                preview = text.slice(0, 60);
+                break;
+              }
             }
           }
-          return {
-            id: meta.id,
-            model: meta.model,
-            updatedAt: new Date(fs.statSync(full).mtimeMs).toISOString(),
-            events: lines.length,
-            preview: preview.slice(0, 60),
-            ...(meta.parent ? { parent: meta.parent } : {}),
-            ...(meta.depth !== undefined ? { depth: meta.depth } : {}),
-          };
-        } catch {
-          return undefined;
         }
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== undefined)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        if (!meta?.id) continue;
+        rows.push({
+          id: meta.id,
+          model: meta.model,
+          updatedAt: new Date(updatedAt).toISOString(),
+          events,
+          preview,
+          ...(meta.parent ? { parent: meta.parent } : {}),
+          ...(meta.depth !== undefined ? { depth: meta.depth } : {}),
+        });
+      } catch {
+        /* 坏会话跳过：列表不该因为一条坏文件整体失败 */
+      }
+    }
+    return rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   // ─────────────────────── 读 ───────────────────────
@@ -416,7 +673,12 @@ export class Session {
     if (!e) throw new Error(`撤回失败：不存在 seq=${seq}`);
     if (e.type !== ANCHOR_TYPE) throw new Error(`撤回失败：seq=${seq} 不是锚点（类型 ${e.type}），锚点机制不能用于其他节点`);
     if (this.retracted.has(seq)) throw new Error(`撤回失败：seq=${seq} 已经被撤回过了`);
-    return this.append("anchor/retract", { seq, reason: opts.reason, by: opts.by, at: new Date().toISOString() });
+    const result = this.append("anchor/retract", { seq, reason: opts.reason, by: opts.by, at: new Date().toISOString() });
+    // 撤回改变的是**投影内容**（deriveEventMessage 对已撤回锚点返回 null），
+    // 而投影是增量缓存的：不清内容代数，模型会一直看到一条"已撤回的约束"。
+    // 而 isProtected 已按日志算出 false —— 同一条节点在两个层给出相反答案。
+    this.contentGeneration++;
+    return result;
   }
 
   /** 当前 surface 上所有受保护节点（按 surface 顺序）。 */
@@ -433,7 +695,27 @@ export class Session {
       throw new Error(`Session.append：type 不能为空（日志只追加，写错擦不掉）`);
     }
     this.assertSingleWriter();
-    const event: SessionEvent = { seq: this.events.length, type, data };
+    this.maybeRotateSegment(type, surfaceOp);
+    // 大工具结果外置：日志只存引用+预览，投影时按引用读回全文（模型仍看到完整内容）
+    let eventData = data;
+    if (type === "tool/result" && typeof data.content === "string" && data.content.length > BLOB_THRESHOLD_CHARS) {
+      const blob = saveBlob(data.content);
+      eventData = {
+        ...data,
+        content: `${data.content.slice(0, 1200)}\n…[大结果已外置到 blob ${blob.id}，投影时自动展开]`,
+        blob,
+      };
+    }
+    const at = this.clock().toISOString();
+    const segmentId = this._segmentId;
+    const event: SessionEvent = {
+      seq: this.events.length,
+      type,
+      data: eventData,
+      at,
+      eventId: `${this.id}:${segmentId}:${this.events.length}`,
+      segmentId,
+    };
     let shadowed: number[] = [];
 
     if (surfaceOp?.op === "append") {
@@ -482,11 +764,15 @@ export class Session {
       event.surfaceOp = surfaceOp;
     }
 
+    // 先落盘、再改内存：真源写失败时 append 必须失败，不能在内存里假装成功。
+    // checksum 必须在 surfaceOp 也确定之后算，否则加载重算会不一致。
+    event.checksum = sessionEventChecksum(event);
+    this.persistEvent(event);
     this.events.push(event);
     this.applySurface(event);
     this.trackState(event);
-    this.persistEvent(event);
     this.onAppend?.(event, shadowed);
+    this.maybeRotateAfter(event);
     return { event, shadowed };
   }
 
@@ -504,6 +790,16 @@ export class Session {
     } else if (event.surfaceOp?.op === "replace") {
       const startIdx = this._nodes.indexOf(event.surfaceOp.startSeq);
       const endIdx = this._nodes.indexOf(event.surfaceOp.endSeq);
+      if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) {
+        throw new Error(
+          `加载/写入时发现坏的 replace：seq=${event.seq} 指向的 surface 区间 [${event.surfaceOp.startSeq}, ${event.surfaceOp.endSeq}] 不存在或顺序错误`,
+        );
+      }
+      const shadowed = this._nodes.slice(startIdx, endIdx + 1);
+      const missing = shadowed.filter((seq) => !event.surfaceOp!.sourceEventSeqs.includes(seq));
+      if (missing.length > 0) {
+        throw new Error(`加载/写入时发现坏的 replace：seq=${event.seq} 的 sourceEventSeqs 漏了 ${missing.join(",")}`);
+      }
       this._nodes.splice(startIdx, endIdx - startIdx + 1, event.seq);
       this.replaceGeneration++;
       this.contentGeneration++;
@@ -547,9 +843,410 @@ export class Session {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       const line = JSON.stringify(event) + "\n";
       fs.appendFileSync(this.filePath, line, "utf8");
-      this.persistedBytes += Buffer.byteLength(line, "utf8");
+      const bytes = Buffer.byteLength(line, "utf8");
+      this.persistedBytes += bytes;
+      this.activeBytes += bytes;
+    } catch (err) {
+      throw new Error(
+        `会话 ${this.id} 真源落盘失败（${this.filePath}）：${err instanceof Error ? err.message : String(err)}。` +
+          "本次写入已中止，内存状态未推进；请检查磁盘/权限后重试。",
+      );
+    }
+  }
+
+  // ─────────────────────── 分段（真源拆分） ───────────────────────
+
+  /**
+   * 是否该封段。
+   *
+   * 规则：**条数 OR 字节**任一达标；并且尽量只在用户轮次开始处切，避免把
+   * assistant(tool_use) 和 tool/result 拆到两个文件里。超过硬上限（128MiB）时，
+   * 即使不在轮次边界也强制封段——防止单文件无限制膨胀。
+   */
+  private maybeRotateSegment(type: string, surfaceOp?: SurfaceOp): void {
+    if (!this.filePath || this.rotating) return;
+    // 带 replace 的事件（压缩写入的摘要替换）绝不能触发封段：
+    // replace 的 startSeq/endSeq 指向旧段 surface，跨段会破坏投影。
+    if (surfaceOp?.op === "replace") return;
+    const count = this.events.length - this._segmentStartSeq;
+    const overLimit = count >= this.segmentMaxEvents || this.activeBytes >= this.segmentMaxBytes;
+    if (!overLimit) return;
+    // 还有未完成的多工具调用 → 等整批结果落完再封段，绝不把 call/result 拆开
+    if (this.pendingToolCalls().length > 0) return;
+    // 只允许在用户轮次开始处封段：宁可文件暂时超过大小阈值，也不能把
+    // assistant(tool_use) 和它的 tool_result 拆到两个文件里。
+    const boundary = type === "user/message" || type === "developer/message";
+    if (!boundary) return;
+    this.rotateSegment();
+  }
+
+  /** 最新一条 assistant 消息里的 tool-call 中，还没有对应 tool/result 的 callId。 */
+  private pendingToolCalls(): string[] {
+    let lastAssistant = -1;
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      if (this.events[i]!.type === "assistant/message") {
+        lastAssistant = i;
+        break;
+      }
+    }
+    if (lastAssistant === -1) return [];
+    const msg = this.events[lastAssistant]!.data.message as Message | undefined;
+    const calls = (msg?.content ?? []).filter(
+      (b): b is Extract<Block, { type: "tool-call" }> => b.type === "tool-call",
+    );
+    if (calls.length === 0) return [];
+    const answered = new Set<string>();
+    for (let i = lastAssistant + 1; i < this.events.length; i++) {
+      const e = this.events[i]!;
+      if (e.type === "tool/result" && typeof e.data.callId === "string") answered.add(e.data.callId);
+    }
+    return calls.filter((c) => !answered.has(c.id)).map((c) => c.id);
+  }
+
+  /**
+   * 硬上限的"事后封段"：等一条**安全事件**写完之后再封（tool/result 之后，
+   * 或一条不带 tool-call 的 assistant 文本之后）。这样长工具循环不会把单文件撑爆，
+   * 同时绝不会把 assistant(tool_use) 和 tool/result 拆开。
+   */
+  private maybeRotateAfter(event: SessionEvent): void {
+    if (!this.filePath || this.rotating) return;
+    if (this.activeBytes < this.segmentMaxBytes) return;
+    if (event.type === "tool/result") {
+      if (this.pendingToolCalls().length > 0) return;
+      this.rotateSegment();
+      return;
+    }
+    if (event.type === "assistant/message") {
+      const msg = event.data.message as Message | undefined;
+      if (msg && !msg.content.some((b) => b.type === "tool-call") && this.pendingToolCalls().length === 0) {
+        this.rotateSegment();
+      }
+    }
+  }
+
+  private rotateSegment(): void {
+    if (!this.filePath) return;
+    const active = this.filePath;
+    if (!fs.existsSync(active)) return;
+    const count = this.events.length - this._segmentStartSeq;
+    if (count <= 0) return;
+
+    const fromSegment = this._segmentId;
+    const toSegment = this._segmentId + 1;
+    const bytes = fs.statSync(active).size;
+    const sha256 = fileSha256(active);
+    const first = this.events[this._segmentStartSeq]!;
+    const last = this.events[this.events.length - 1]!;
+    const handoffText = this.buildHandoffText(fromSegment, toSegment);
+    const name = segmentFileName(this.id, fromSegment);
+    const sealedInfo: SegmentInfo = {
+      segmentId: fromSegment,
+      file: name,
+      startSeq: this._segmentStartSeq,
+      endSeq: this.events.length - 1,
+      startAt: first.at ?? this.clock().toISOString(),
+      endAt: last.at ?? this.clock().toISOString(),
+      bytes,
+      sha256,
+      status: "sealed",
+    };
+
+    // 先写 pending manifest，再 rename：崩溃后加载能认出"已 rename 但未登记"的段。
+    writeManifest({
+      sessionId: this.id,
+      version: 1,
+      segments: [...this.sealed],
+      pending: sealedInfo,
+      updatedAt: this.clock().toISOString(),
+    });
+    sealActiveFile(this.id, fromSegment);
+    this.sealed.push(sealedInfo);
+    writeManifest({
+      sessionId: this.id,
+      version: 1,
+      segments: [...this.sealed],
+      updatedAt: this.clock().toISOString(),
+    });
+
+    this._segmentId = toSegment;
+    this._segmentStartSeq = this.events.length;
+    this.activeBytes = 0;
+    this.persistedBytes = 0;
+
+    // 新段第一条：跨段交接（投影从新段开始也不丢摘要/锚点/任务）
+    this.rotating = true;
+    try {
+      this.append(
+        "segment/handoff",
+        {
+          handoff: {
+            fromSegment,
+            toSegment,
+            at: this.clock().toISOString(),
+            lastSeq: this.events.length - 1,
+            text: handoffText,
+          },
+        },
+        { op: "append" },
+      );
+    } finally {
+      this.rotating = false;
+    }
+  }
+
+  /** 生成跨段交接文本：摘要链 + 锚点 + 目标/任务/问题状态 + 上轮结尾。 */
+  handoffText(toSegment: number = this._segmentId + 1): string {
+    return this.buildHandoffText(this._segmentId, toSegment);
+  }
+
+  /**
+   * 章节化：从当前会话的 handoff 快照开一条新会话（Continue-As-New 的落地）。
+   * 旧会话不删、可归档；新章节只带交接快照，不再重放旧日志。
+   */
+  static createChapter(source: Session, persist = true, options: SessionOptions = {}): Session {
+    const id = `s_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const meta: SessionMeta = {
+      id,
+      model: source.meta.model,
+      cwd: source.meta.cwd,
+      createdAt: new Date().toISOString(),
+      chapterOf: source.id,
+    };
+    const s = new Session(meta, persist ? sessionActivePath(id) : undefined, options);
+    s.append("session/created", { meta });
+    s.append(
+      "segment/handoff",
+      {
+        handoff: {
+          fromSegment: source.segmentId,
+          toSegment: 1,
+          at: s.clock().toISOString(),
+          lastSeq: source.logLength - 1,
+          fromSession: source.id,
+          text: `【章节续接】来自会话 ${source.id} 的交接。\n${source.handoffText()}`,
+        },
+      },
+      { op: "append" },
+    );
+    return s;
+  }
+
+  private buildHandoffText(fromSegment: number, toSegment: number): string {
+    const parts: string[] = [
+      `【分段交接】旧日志第 ${fromSegment} 段（seq 0..${this.events.length - 1}）即将封存，本段是第 ${toSegment} 段。`,
+      "以下是继续工作必须知道的内容；更早的原文在封存段里，可按 seq/日期回查。",
+    ];
+
+    // 最近摘要链
+    const summaries: string[] = [];
+    for (let i = this.events.length - 1; i >= 0 && summaries.length < 2; i--) {
+      const e = this.events[i]!;
+      if (e.type !== "compaction/summary") continue;
+      const summary = typeof e.data.summary === "string" ? e.data.summary.trim() : "";
+      if (summary) summaries.unshift(summary.slice(0, 1800));
+    }
+    if (summaries.length > 0) {
+      parts.push("## 最近摘要", ...summaries.map((s) => s.trim()));
+    }
+
+    // 当前锚点（不可忘的约束）
+    const anchors = this.activeAnchors();
+    if (anchors.length > 0) {
+      parts.push("## 生效约束（锚点）", ...anchors.map((a) => `- ${a.content}（seq=${a.seq}）`));
+    }
+
+    // 目标/任务/计划/问题等状态：每种类型取最新一条
+    const statePrefixes = ["goal/", "todo/", "plan/", "question/", "approval/", "task/"];
+    const seenPrefix = new Set<string>();
+    const stateLines: string[] = [];
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      const e = this.events[i]!;
+      const prefix = statePrefixes.find((p) => e.type.startsWith(p));
+      if (!prefix || seenPrefix.has(prefix)) continue;
+      seenPrefix.add(prefix);
+      stateLines.push(`- ${e.type}: ${JSON.stringify(e.data).slice(0, 600)}`);
+    }
+    if (stateLines.length > 0) parts.push("## 当前目标/任务/问题", ...stateLines.reverse());
+
+    // 待回答问题：用问题状态折叠（open + continued 都算未答；pending/超时问题仍可迟到回答）
+    const activeQuestions = foldQuestions(this.events).active.slice(-5);
+    if (activeQuestions.length > 0) {
+      parts.push(
+        "## 待回答问题（用户还没答）",
+        ...activeQuestions.map(
+          (q) => `- callId=${q.callId} state=${q.state} questions=${JSON.stringify(q.questions).slice(0, 700)}`,
+        ),
+      );
+    }
+
+    // 上轮结尾：最近 user + assistant 各一条
+    const tail: string[] = [];
+    let seenUser = false;
+    let seenAssistant = false;
+    for (let i = this.events.length - 1; i >= 0 && (!seenUser || !seenAssistant); i--) {
+      const e = this.events[i]!;
+      if (e.type === "user/message" && !seenUser) {
+        seenUser = true;
+        const m = this.deriveEventMessage(e);
+        const text = (m?.content ?? [])
+          .filter((b) => b.type === "text")
+          .map((b) => (b as { text: string }).text)
+          .join("\n");
+        if (text) tail.push(`用户：${text.slice(0, 800)}`);
+      } else if (e.type === "assistant/message" && !seenAssistant) {
+        seenAssistant = true;
+        const m = this.deriveEventMessage(e);
+        const text = (m?.content ?? [])
+          .filter((b) => b.type === "text")
+          .map((b) => (b as { text: string }).text)
+          .join("\n");
+        if (text) tail.push(`助手：${text.slice(0, 800)}`);
+      }
+    }
+    if (tail.length > 0) parts.push("## 上轮结尾", ...tail.reverse());
+    return parts.join("\n").slice(0, 6000);
+  }
+
+  get segmentId(): number {
+    return this._segmentId;
+  }
+
+  /** 按日期（YYYY-MM-DD）取事件；旧日志没有 at 时已在加载时补近似值。 */
+  eventsOnDate(date: string): SessionEvent[] {
+    const day = date.slice(0, 10);
+    return this.events.filter((e) => typeof e.at === "string" && e.at.slice(0, 10) === day);
+  }
+
+  /** 按时间区间取事件（ISO 字符串比较即可，均为 UTC ISO）。 */
+  eventsBetween(fromIso: string, toIso: string): SessionEvent[] {
+    return this.events.filter(
+      (e) => typeof e.at === "string" && e.at >= fromIso && e.at <= toIso,
+    );
+  }
+
+  get segmentManifest(): SegmentManifest {
+    return { sessionId: this.id, version: 1, segments: [...this.sealed], updatedAt: this.clock().toISOString() };
+  }
+
+  /** 把已封存段 gzip 冷归档（原文件移走，manifest 记 archiveFile）；不影响读取。 */
+  archiveSegments(): { archived: number; bytesBefore: number; bytesAfter: number } {
+    if (!this.filePath) return { archived: 0, bytesBefore: 0, bytesAfter: 0 };
+    const result = archiveSealedSegments(this.id);
+    const manifest = readManifest(this.id);
+    if (manifest) this.sealed = [...manifest.segments];
+    return result;
+  }
+
+  // ─────────────────────── 压缩台账（L0 只准消费一次） ───────────────────────
+
+  /**
+   * 压缩台账。优先读 <id>.compactions.jsonl；旧会话没有台账时，从日志里的
+   * compaction/summary 事件派生（只读，不写盘），这样老会话也能被审计。
+   */
+  get compactionLedger(): CompactionLedgerRecord[] {
+    if (this.ledgerCache) return this.ledgerCache;
+    const file = sessionLedgerPath(this.id);
+    if (fs.existsSync(file)) {
+      const rows: CompactionLedgerRecord[] = [];
+      for (const raw of readEventLines(file)) {
+        const rec = raw as unknown as CompactionLedgerRecord;
+        if (rec?.id && Array.isArray(rec.regions)) rows.push(rec);
+      }
+      if (rows.length > 0) {
+        this.ledgerCache = rows;
+        return rows;
+      }
+    }
+    // 从历史 summary 事件派生：每条 summary 记录自己遮蔽的区域
+    const derived: CompactionLedgerRecord[] = [];
+    for (const e of this.events) {
+      if (e.type !== "compaction/summary") continue;
+      const seqs = Array.isArray(e.data.shadowedSeqs) ? e.data.shadowedSeqs.map(Number).filter(Number.isFinite) : [];
+      if (seqs.length === 0) continue;
+      const startSeq = Math.min(...seqs);
+      const endSeq = Math.max(...seqs);
+      derived.push({
+        id: `cmp_legacy_${e.seq}`,
+        type: "compaction/ledger",
+        at: e.at ?? this.clock().toISOString(),
+        startSeq,
+        endSeq,
+        regions: [{ startSeq, endSeq }],
+        summarySeqs: [e.seq],
+        artifact: "summary",
+        version: 1,
+        status: "committed",
+      });
+    }
+    this.ledgerCache = derived;
+    return derived;
+  }
+
+  /** 返回与给定区间重叠的已提交压缩记录（用于"同一段日志只消费一次"的硬校验）。 */
+  findCompactionOverlap(startSeq: number, endSeq: number): CompactionLedgerRecord | undefined {
+    return this.compactionLedger.find(
+      (rec) =>
+        rec.status === "committed" &&
+        rec.regions.some((r) => Math.max(startSeq, r.startSeq) <= Math.min(endSeq, r.endSeq)),
+    );
+  }
+
+  /** 压缩前硬校验：每个 region 都不能与已提交区间重叠；重叠直接拒绝，绝不能先写日志再告警。 */
+  assertCompactionAvailable(regions: Array<{ startSeq: number; endSeq: number }>): void {
+    for (const region of regions) {
+      const overlap = this.findCompactionOverlap(region.startSeq, region.endSeq);
+      if (overlap) {
+        throw new Error(
+          `压缩拒绝：区间 ${region.startSeq}..${region.endSeq} 与已消费记录 ${overlap.id}（${overlap.startSeq}..${overlap.endSeq}）重叠。` +
+            "同一段日志只允许被压缩一次。",
+        );
+      }
+    }
+  }
+
+  /** 压缩成功后落一条台账。台账写文件失败不反转已提交的压缩，但会抛给调用方记录。 */
+  recordCompaction(record: Omit<CompactionLedgerRecord, "id" | "at" | "version" | "status">): CompactionLedgerRecord {
+    // compact() 是先写 summary 事件、再记账；此时 compactionLedger 的派生缓存里
+    // 会把**本次刚写的 summary** 当成一条 legacy 记录，导致自己和自己冲突。
+    // 记账时先排除 summarySeqs 与本次重叠的派生记录，再检查历史区间重叠。
+    const currentSummary = new Set(record.summarySeqs);
+    const baseLedger = this.compactionLedger.filter(
+      (rec) => !rec.summarySeqs.some((seq) => currentSummary.has(seq)),
+    );
+    const overlap = baseLedger.find(
+      (rec) =>
+        rec.status === "committed" &&
+        rec.regions.some((r) => Math.max(record.startSeq, r.startSeq) <= Math.min(record.endSeq, r.endSeq)),
+    );
+    if (overlap) {
+      throw new Error(
+        `压缩台账冲突：区间 ${record.startSeq}..${record.endSeq} 与已提交记录 ${overlap.id}（${overlap.startSeq}..${overlap.endSeq}）重叠。` +
+          "同一段日志不允许被重复消费。",
+      );
+    }
+    const rec: CompactionLedgerRecord = {
+      ...record,
+      id: `cmp_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      type: "compaction/ledger",
+      at: this.clock().toISOString(),
+      version: (baseLedger.at(-1)?.version ?? 1),
+      status: "committed",
+    };
+    this.ledgerCache = [...baseLedger, rec];
+    this.persistLedger(this.ledgerCache);
+    return rec;
+  }
+
+  private persistLedger(rows: readonly CompactionLedgerRecord[]): void {
+    if (!this.filePath) return; // 内存会话（测试/派生）不写盘
+    try {
+      const file = sessionLedgerPath(this.id);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      fs.renameSync(tmp, file);
     } catch {
-      // 落盘失败不影响主流程，但会在 trace 里被 notice 显示
+      /* 台账写失败不影响对话；错误由调用方通过返回值/日志处理 */
     }
   }
 
@@ -642,12 +1339,24 @@ export class Session {
         if (event.type === "developer/message") return { role: "user", content: message.content };
         return message;
       }
+      case "segment/handoff": {
+        const handoff = event.data.handoff as { text?: unknown } | undefined;
+        const text = typeof handoff?.text === "string" ? handoff.text.trim() : "";
+        if (!text) return null;
+        return { role: "user", content: [{ type: "text", text }] };
+      }
       case "tool/result": {
         const images = readImageMetas(event.data.images);
+        const blob = event.data.blob as { id?: unknown } | undefined;
+        const blobContent = typeof blob?.id === "string" ? readBlob(blob.id) : undefined;
         const block: Block = {
           type: "tool-result",
           toolCallId: event.data.callId as string,
-          content: event.data.content as string,
+          content:
+            blobContent ??
+            (typeof blob?.id === "string"
+              ? `${String(event.data.content ?? "")}\n[警告：blob ${blob.id} 缺失/损坏，以上只是预览，未拿到完整工具结果]`
+              : (event.data.content as string)),
           ...(event.data.isError === true ? { isError: true } : {}),
           ...(images.length > 0 ? { images } : {}),
         };

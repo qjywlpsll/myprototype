@@ -30,6 +30,14 @@ import { fileURLToPath } from "node:url";
 import { Agent } from "../core/loop.ts";
 import { Session } from "../core/session.ts";
 import { SESSIONS_DIR } from "../core/paths.ts";
+import {
+  isSealedSegmentName,
+  readEventLines,
+  sessionActivePath,
+  sessionLedgerPath,
+  sessionLogPaths,
+  sessionManifestPath,
+} from "../core/session-storage.ts";
 import { idleMsSince, markHumanActivity } from "../core/human-activity.ts";
 import { HISTORY_MAX_TURNS, HISTORY_MAX_EVENTS, windowSessionHistory } from "../core/history-window.ts";
 import { COMPACTION_INSTRUCTION } from "../core/compaction.ts";
@@ -83,6 +91,12 @@ import type { ImageMeta } from "../domain/index.ts";
 import { foldQuestions, lateAnswerText, readAnswers, validateAnswers } from "../core/question-state.ts";
 import { SubagentHub, createSubagentTool, createSendMessageTool, createInterruptAgentTool } from "../subagent/hub.ts";
 import { createWorkflowTool } from "../workflow/tool.ts";
+import { StaffRuntime } from "../staff/runtime.ts";
+import { readRegistry as readStaffRegistry } from "../staff/store.ts";
+import { TaskStore } from "../team/task-store.ts";
+import { TaskDispatcher } from "../team/dispatcher.ts";
+import { TriggerService } from "../triggers/service.ts";
+import { createTriggerTools } from "../triggers/tools.ts";
 import type { Emit, Tool } from "../domain/index.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -145,7 +159,22 @@ interface RunState {
   questions?: WebQuestionChannel;
 }
 
+interface QueuedTurn {
+  text: string;
+  policy: string;
+  planMode: boolean;
+  images: ImageMeta[];
+}
+
 let currentRun: RunState | undefined;
+/** 用户在当前轮运行时发来的消息：排队，当前轮结束后自动提交（不插进当前轮）。 */
+const queuedTurns: QueuedTurn[] = [];
+
+function clearQueuedTurns(reason: string): void {
+  if (queuedTurns.length === 0) return;
+  queuedTurns.length = 0;
+  broadcast({ type: "notice", level: "warn", message: `已清空排队消息：${reason}` });
+}
 
 // 进程级兜底（课件七层里的第 6 层）：Web 模式下最怕的就是一个漏网的异步异常
 // 把整个服务带走 —— 所有页面一起掉线、正在跑的会话全部丢失。
@@ -174,6 +203,12 @@ let mcp: McpAttachResult = { tools: [], clients: [], servers: [], failures: [], 
  * 那时的答案要靠 `agent.deliver()` 唤醒一轮新的。运行结束后它只服务这一件事。
  */
 let lastRun: RunState | undefined;
+
+/**
+ * 长期员工运行时（Host 级）：进程启动时按配置创建，跨 `/api/run` 存活。
+ * 员工有自己的会话/日志/记忆；这里只负责把"员工决定汇报"的消息转给 leader。
+ */
+let staffRuntime: StaffRuntime | undefined;
 
 /**
  * 最后一次**人工使用**的会话（跨重启）。
@@ -251,6 +286,41 @@ function notifyJobFinished(text: string): void {
   queuedJobNotices.push(text);
   while (queuedJobNotices.length > MAX_QUEUED_JOB_NOTICES) queuedJobNotices.shift();
 }
+
+/** 空闲唤醒失败时的回退队列（只在 startRun 因竞态抛错时用到）。 */
+const staffPendingReports: string[] = [];
+/**
+ * 员工汇报 / 宿主通知：**leader 空闲时把它叫醒**，而不是永远排队。
+ * 之前的实现是硬编码 `return false`（永远排队），而 `takePendingReports()` 只在
+ * 「用户下一次 POST /api/run」时才被消费 —— 于是没人发消息，员工汇报就永远躺在队列里。
+ * 实测：员工干完任务汇报，leader 会话毫无反应，看起来像"没被唤醒"。
+ *
+ * 现在按 leader 状态分两种：
+ *   - **正在跑** → `deliver()` 入队，下个 preStep 领取（不打断当前轮，原有语义）；
+ *   - **空闲** → 走 `startRun()`（和用户消息完全同一条路径：会话、审批、run/done 事件都齐）。
+ *
+ * 为什么空闲时不用 `deliver()`：`deliver()` 会直接 drive 一个**已存在的 agent**，
+ * 绕过了 `currentRun` 的互斥与事件广播；紧接着用户点发送就会两个 drive 抢同一条会话
+ * （2026-12-03 的真实 400 事故就是这个形状）。`startRun` 自带 `if (currentRun) throw`。
+ */
+function wakeLeaderWith(text: string, source: string): boolean {
+  if (currentRun) {
+    void currentRun.agent.deliver(text, source);
+    return true;
+  }
+  // 空闲：开一轮真正的 run（readonly 是安全默认，和定时任务一致）
+  void startRun(text, "readonly", [], false, source).catch((err: unknown) => {
+    // 竞态（刚好有人同时点了发送）：回落成排队，不丢消息
+    staffPendingReports.push(text);
+    broadcast({
+      type: "notice",
+      level: "warn",
+      message: `唤醒 leader 失败，消息已排队等下一轮：${err instanceof Error ? err.message : String(err)}`,
+    });
+  });
+  return true;
+}
+
 
 /**
  * 活动会话：`/api/run` 优先复用它（同一会话多轮追加），只有新建/切换时才变。
@@ -333,46 +403,40 @@ let sessionIndexAt = 0;
 /** 会话 id → 磁盘路径。**校验放这里**：id 来自 HTTP，拼路径前必须挡住 ../ 之类。 */
 function sessionPathOf(id: string): string {
   if (!SESSION_ID_RE.test(id)) throw new Error("会话 id 不合法");
-  const file = path.join(SESSIONS_DIR, `${id}.jsonl`);
+  const file = sessionActivePath(id);
   if (path.resolve(path.dirname(file)) !== path.resolve(SESSIONS_DIR)) throw new Error("会话 id 不合法");
   return file;
 }
 
-function summarizeSession(id: string, file: string, updatedAt: string, key: string): { key: string; summary: SessionSummary } | undefined {
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    return undefined;
-  }
+function summarizeSession(id: string, _file: string, _updatedAt: string, key: string): { key: string; summary: SessionSummary } | undefined {
+  const files = sessionLogPaths(id);
+  if (files.length === 0) return undefined;
   let meta: { id?: string; model?: string; cwd?: string; createdAt?: string; parent?: string; depth?: number } | undefined;
   let events = 0;
   let preview = "";
-  for (const raw of text.split("\n")) {
-    if (!raw.trim()) continue;
-    events++;
-    if (!meta) {
-      try {
-        meta = (JSON.parse(raw) as { data?: { meta?: typeof meta } }).data?.meta;
-      } catch {
-        return undefined;
-      }
-      if (!meta?.id) return undefined;
-      continue;
-    }
-    // 预览 = 第一条真实用户发言；后面不关心的行不做 JSON.parse（1500 个文件时这是主要开销）
-    if (!preview && raw.includes('"user/message"')) {
-      try {
-        const event = JSON.parse(raw) as { type?: string; data?: { message?: { content?: Array<{ type?: string; text?: string }> } } };
-        if (event.type === "user/message") {
-          preview = (event.data?.message?.content ?? [])
+  let updatedAt = 0;
+  for (const file of files) {
+    try {
+      updatedAt = Math.max(updatedAt, fs.statSync(file).mtimeMs);
+      const lines = readEventLines(file);
+      events += lines.length;
+      if (!meta) meta = lines[0]?.data.meta as typeof meta;
+      if (!preview) {
+        for (const raw of lines) {
+          if (raw.type !== "user/message") continue;
+          const msg = raw.data.message as { content?: Array<{ type?: string; text?: string }> } | undefined;
+          const text = (msg?.content ?? [])
             .filter((b) => b.type === "text")
             .map((b) => b.text ?? "")
             .join(" ");
+          if (text) {
+            preview = text;
+            break;
+          }
         }
-      } catch {
-        /* 坏行跳过 */
       }
+    } catch {
+      continue;
     }
   }
   if (!meta?.id) return undefined;
@@ -381,10 +445,10 @@ function summarizeSession(id: string, file: string, updatedAt: string, key: stri
     summary: {
       id: meta.id,
       model: meta.model ?? "?",
-      updatedAt,
+      updatedAt: new Date(updatedAt).toISOString(),
       events,
       preview: preview.slice(0, 120),
-      createdAt: meta.createdAt ?? updatedAt,
+      createdAt: meta.createdAt ?? new Date(updatedAt).toISOString(),
       ...(meta.parent ? { parent: meta.parent } : {}),
       ...(meta.depth !== undefined ? { depth: meta.depth } : {}),
     },
@@ -399,7 +463,9 @@ function refreshSessionIndex(full: boolean): void {
   }
   let names: string[];
   try {
-    names = fs.readdirSync(SESSIONS_DIR).filter((name) => name.endsWith(".jsonl"));
+    names = fs
+      .readdirSync(SESSIONS_DIR)
+      .filter((name) => name.endsWith(".jsonl") && !isSealedSegmentName(name));
   } catch {
     return;
   }
@@ -524,21 +590,39 @@ function bootAttachments(cwd: string): AttachmentStore | undefined {
   return attachmentStore;
 }
 
-/** 校验前端传来的图片元数据：形状对、数量对、对象真的在磁盘上。 */
+/**
+ * 校验前端传来的图片元数据：形状对、数量对、对象真的在磁盘上。
+ *
+ * 注意它**不是**防伪造的边界：id/mediaType/bytes 三个字段都是前端给的，
+ * 拿它去"验证它自己"永远成立。真正可信的是落盘那一刻（`/api/attach` 由服务端
+ * 按魔数重新算 id 与尺寸）。这里只做三件事：
+ *   1. 形状严格（id 必须是 64 位 sha256 十六进制 —— 顺便挡住 `../` 之类的路径拼接）；
+ *   2. 用**服务端算出来的** id/bytes 去读盘（不采信前端给的 bytes 作为白名单）；
+ *   3. 数量上限。
+ */
 function readIncomingImages(raw: unknown, cfg: ReturnType<typeof loadConfig>): ImageMeta[] {
   if (!cfg.attachments || raw === undefined) return [];
   if (!Array.isArray(raw)) throw new Error("images 必须是数组");
   const store = bootAttachments(cfg.cwd);
   if (!store) throw new Error("这个部署没有启用图片附件");
+  const IMAGE_ID_RE = /^[a-f0-9]{64}$/;
+  const MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
   const images: ImageMeta[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") throw new Error("images 里有一项不是对象");
     const meta = item as Partial<ImageMeta>;
-    if (typeof meta.id !== "string" || typeof meta.mediaType !== "string" || typeof meta.bytes !== "number") {
-      throw new Error("images 里有一项缺少 id/mediaType/bytes");
+    if (typeof meta.id !== "string" || !IMAGE_ID_RE.test(meta.id)) {
+      throw new Error("images 里有一项的 id 不是合法附件摘要（64 位 hex）");
     }
-    // 真读一遍：长度 + 摘要都要对（防前端伪造 / 磁盘被改）
-    store.load(meta as ImageMeta);
+    if (typeof meta.mediaType !== "string" || !MEDIA_TYPES.has(meta.mediaType)) {
+      throw new Error(`images 里有一项的 mediaType 不受支持：${String(meta.mediaType)}`);
+    }
+    if (typeof meta.bytes !== "number" || !Number.isFinite(meta.bytes) || meta.bytes <= 0) {
+      throw new Error("images 里有一项缺少合法的 bytes");
+    }
+    // 读盘校验（长度/摘要对不上 = 附件不存在或被替换）。**以磁盘为准**：
+    // load() 自己会核对 `bytes === 实际长度` 与 `sha256 === id`，前端填什么都不影响结论。
+    store.load({ id: meta.id, mediaType: meta.mediaType as ImageMeta["mediaType"], bytes: meta.bytes });
     images.push(meta as ImageMeta);
   }
   if (images.length > cfg.attachmentMaxImagesPerMessage) {
@@ -704,6 +788,13 @@ async function startRun(
         }),
       );
     }
+    // 长期员工（staff_*）：只给主级注册；员工自己的工具面在 staff/assemble.ts 里装配。
+    if ((s.meta.depth ?? 0) === 0 && staffRuntime) {
+      for (const tool of staffRuntime.leaderTools()) reg.add(tool);
+      if (triggerService) {
+        for (const tool of createTriggerTools(triggerService)) reg.add(tool);
+      }
+    }
     return reg;
   };
 
@@ -739,6 +830,14 @@ async function startRun(
     repeatPreviewChars: cfg.repeatPreviewChars,
     retryPolicy: { maxRetries: cfg.llmMaxRetries, baseDelayMs: cfg.llmRetryBaseDelayMs, maxDelayMs: cfg.llmRetryMaxDelayMs },
     runtimeContext: cfg.runtimeContext,
+    planModeStrict: cfg.planModeStrict,
+    // 子代理的写边界必须和主 agent 同源；不传就等于库层默认的 danger-full-access
+    sandbox: {
+      mode: cfg.sandboxMode,
+      workspaceRoot: cfg.cwd,
+      additionalWritableRoots: cfg.additionalWritableRoots,
+      shellSandbox: cfg.sandboxShell,
+    },
     policyName,
     maxParallelToolCalls: cfg.maxParallelToolCalls,
     baseTools,
@@ -793,6 +892,9 @@ async function startRun(
               llm,
               model: cfg.model,
               dir: memoryDir,
+              role: "team",
+              autoL2: cfg.memoryAutoL2,
+              l2MinFacts: cfg.memoryL2MinFacts,
               emit,
             }).catch((err: unknown) => {
               broadcast({
@@ -878,6 +980,15 @@ async function startRun(
   for (const text of queuedJobNotices.splice(0, queuedJobNotices.length)) {
     agent.preloadDelivery(text, "job");
   }
+  // 员工在 leader 空闲期间送达的汇报：和后台任务通知走同一条 preload 通道（不额外开轮）。
+  // 这里包含两类：员工自己的 pendingReports（它判定"leader 忙"时排的），
+  // 以及 wakeLeaderWith 在竞态下回落的 staffPendingReports。
+  for (const text of staffRuntime?.takePendingReports() ?? []) {
+    agent.preloadDelivery(text, "staff");
+  }
+  for (const text of staffPendingReports.splice(0, staffPendingReports.length)) {
+    agent.preloadDelivery(text, "staff");
+  }
 
   // 后台跑，不阻塞 HTTP 响应
   void (async () => {
@@ -912,9 +1023,31 @@ async function startRun(
       // **但已超时的提问留着** —— 迟到回答还能把 agent 唤醒一轮。
       run.approvals?.denyAll("运行已结束");
       run.questions?.cancelAll("运行已结束，没有人回答这个问题");
-      if (currentRun === run) currentRun = undefined;
+      const wasCurrent = currentRun === run;
+      if (wasCurrent) currentRun = undefined;
       // 侧栏要看到最新的事件数/预览；运行结束后手动盖一条索引，不用扫盘
       touchSessionIndex(session);
+      // 当前轮结束后，自动提交运行期间排队的用户消息（只 peek，不先删除；
+      // 启动成功才移除，避免被 stop/切换清空后还“启动幽灵消息”或被并发抢走丢失）。
+      if (wasCurrent && queuedTurns.length > 0) {
+        const next = queuedTurns[0]!;
+        broadcast({ type: "notice", level: "info", message: `开始处理排队消息（排队 ${queuedTurns.length} 条）` });
+        setTimeout(() => {
+          if (!queuedTurns.includes(next)) return; // stop/切换已清空
+          void startRun(next.text, next.policy, next.images, next.planMode)
+            .then(() => {
+              const idx = queuedTurns.indexOf(next);
+              if (idx >= 0) queuedTurns.splice(idx, 1);
+            })
+            .catch((err) => {
+              broadcast({
+                type: "notice",
+                level: "error",
+                message: `排队消息启动失败（保留在队首，下一轮再试）：${err instanceof Error ? err.message : String(err)}`,
+              });
+            });
+        }, 0);
+      }
     }
   })();
 
@@ -933,6 +1066,42 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body);
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(text);
+}
+
+/**
+ * 同源 / 非浏览器守卫（**CSRF**）。
+ *
+ * 之前的态度是"服务只绑 127.0.0.1，所以只有本机能访问"。问题是**浏览器就是本机**：
+ * 任意网页都能让本机浏览器对 127.0.0.1 发跨站 POST（`no-cors` 也能发，
+ * 只是读不到响应），于是 `/api/run` 可以被别的网页凭空点着一轮 agent。
+ *
+ * 三条都是浏览器会自动带上的事实，不需要服务端存 token：
+ *   1. `Origin`：跨站请求一定带、且是我们自己的地址才放行（脚本/curl 不带，放行）；
+ *   2. `Sec-Fetch-Site`：Chromium/Firefox 会标 `cross-site` / `same-site`，直接拒；
+ *   3. `Host`：防 DNS rebinding（一个域名解析到 127.0.0.1 时 Host 不是本机名）。
+ *
+ * 目标不是认证（本来就没有多用户），是"只有本页面能驱动本服务"。
+ */
+const SELF_HOSTS = new Set([`${HOST}:${PORT}`, `localhost:${PORT}`]);
+const SELF_ORIGINS = new Set([`http://${HOST}:${PORT}`, `http://localhost:${PORT}`]);
+
+/** 会改变状态的 HTTP 方法要过这道门。 */
+function isSameOriginRequest(req: http.IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (typeof origin === "string" && origin !== "" && !SELF_ORIGINS.has(origin)) return false;
+  const site = req.headers["sec-fetch-site"];
+  if (typeof site === "string" && site !== "same-origin" && site !== "none") return false;
+  const host = req.headers.host;
+  if (typeof host === "string" && host !== "" && !SELF_HOSTS.has(host.toLowerCase())) return false;
+  return true;
+}
+
+/** 表单能发出来的三种"简单内容类型"一律拒（CSRF 的经典载体）；JSON 与无 body 放行。 */
+function isSimpleFormContentType(req: http.IncomingMessage): boolean {
+  const raw = req.headers["content-type"];
+  if (typeof raw !== "string") return false;
+  const type = raw.split(";")[0]!.trim().toLowerCase();
+  return type === "application/x-www-form-urlencoded" || type === "multipart/form-data" || type === "text/plain";
 }
 
 async function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -1078,6 +1247,9 @@ function distillAfterManualCompaction(
     llm,
     model: cfg.model,
     dir: memoryDir,
+    role: "team",
+    autoL2: cfg.memoryAutoL2,
+    l2MinFacts: cfg.memoryL2MinFacts,
     emit: (type, data) => broadcast({ type, ...data }),
   }).catch((err: unknown) => {
     broadcast({
@@ -1106,6 +1278,13 @@ setInterval(() => {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://${HOST}:${PORT}`);
   const route = url.pathname;
+
+  // CSRF 门（见 isSameOriginRequest 注释）：只挡会改状态的请求。
+  // 必须在任何路由之前 —— 否则 /api/run 已经跑起来了再拒，等于没拒。
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    if (!isSameOriginRequest(req)) return json(res, 403, { error: "跨站请求被拒绝（只服务本页面）" });
+    if (isSimpleFormContentType(req)) return json(res, 415, { error: "只接受 application/json" });
+  }
 
   // 静态文件
   const asset = STATIC[route];
@@ -1192,6 +1371,7 @@ const server = http.createServer(async (req, res) => {
       questions,
       /** 有没有通道在等（UI 用它判断"能不能提交"，和"能不能答"是两件事） */
       answerable: run?.questions?.listForeground() ?? [],
+      queuedTurns: queuedTurns.length,
     });
     return;
   }
@@ -1316,18 +1496,84 @@ const server = http.createServer(async (req, res) => {
   if (route === "/api/sessions" && req.method === "GET") {
     const archived = url.searchParams.get("archived") === "1";
     const includeChildren = url.searchParams.get("includeChildren") === "1";
-    const { sessions, total, children, childrenTotal } = listSessionSummaries(undefined, {
+    const raw = listSessionSummaries(undefined, {
       archived,
       includeChildren,
     });
+    // 员工的会话不进普通会话列表（它们是"员工的工作记录"，走左侧员工区 / /api/staff）。
+    const staffSessionIds = new Set(readStaffRegistry().employees.map((e) => e.sessionId));
+    const sessions = raw.sessions.filter((s) => !staffSessionIds.has(s.id));
+    const children = (raw.children ?? []).filter((s) => !staffSessionIds.has(s.id));
     return json(res, 200, {
       sessions,
-      total,
-      ...(includeChildren ? { children, childrenTotal } : {}),
+      total: sessions.length,
+      ...(includeChildren ? { children, childrenTotal: children.length } : {}),
       activeSessionId: activeSession?.id ?? null,
       running: currentRun !== undefined,
       epoch: sessionEpoch,
       frameSeq,
+    });
+  }
+
+  // 员工列表（左侧员工区）：只读；员工由 leader 通过 staff_* 工具雇佣/派活/销毁。
+  // 即使本宿主没启用 staff（例如员工是 CLI 里雇的），也把注册表里的人员列出来（离线只读可查看历史）。
+  if (route === "/api/staff" && req.method === "GET") {
+    const employees = staffRuntime
+      ? staffRuntime.list()
+      : readStaffRegistry().employees.map((e) => ({ ...e, status: "offline" as const }));
+    return json(res, 200, { enabled: Boolean(staffRuntime), employees });
+  }
+
+  // 任务板（右侧面板）：只读列表；任务的创建/取消由 leader 通过 task_* 工具完成。
+  if (route === "/api/tasks" && req.method === "GET") {
+    const tasks = taskStore?.list() ?? [];
+    return json(res, 200, {
+      enabled: Boolean(taskStore),
+      tasks,
+      counts: tasks.reduce<Record<string, number>>((acc, t) => {
+        acc[t.status] = (acc[t.status] ?? 0) + 1;
+        return acc;
+      }, {}),
+    });
+  }
+
+  // 触发层：最近事件 + 定时生产者（只读面板数据）
+  if (route === "/api/triggers" && req.method === "GET") {
+    return json(res, 200, {
+      enabled: Boolean(triggerService),
+      events: triggerService?.listEvents(50) ?? [],
+      timers: triggerService?.listTimers() ?? [],
+    });
+  }
+
+  // 外部 webhook → 触发事件 → 任务（阶段 A）。必须带 token；默认拒绝（安全默认）。
+  if (route.startsWith("/api/hooks/") && req.method === "POST") {
+    if (!triggerService) return json(res, 404, { error: "触发层未启用（需要 staff.enabled 且 triggers.enabled）" });
+    const expected = bootCfg.triggers.webhookToken;
+    if (!expected) {
+      return json(res, 401, {
+        error: "webhook 未配置 token：请在 config.json 设 triggers.webhookToken 或环境变量 HARNESS_TRIGGER_TOKEN",
+      });
+    }
+    const token = String(req.headers["x-trigger-token"] ?? url.searchParams.get("token") ?? "");
+    if (token !== expected) return json(res, 401, { error: "token 不正确" });
+    let body: unknown;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { error: `body 不是合法 JSON：${err instanceof Error ? err.message : String(err)}` });
+    }
+    if (JSON.stringify(body ?? null).length > 256 * 1024) {
+      return json(res, 413, { error: "body 太大（上限 256KB）" });
+    }
+    const result = triggerService.ingestWebhook(body);
+    return json(res, 200, {
+      ok: true,
+      duplicate: result.duplicate,
+      status: result.event.status,
+      triggerId: result.event.id,
+      ...(result.event.taskId ? { taskId: result.event.taskId } : {}),
+      ...(result.event.reason ? { reason: result.event.reason } : {}),
     });
   }
 
@@ -1381,6 +1627,7 @@ const server = http.createServer(async (req, res) => {
     if (currentRun) return json(res, 409, { error: "有运行正在进行，等它结束（或先停止）再新建会话" });
     activeSession = undefined;
     sessionEpoch++;
+    clearQueuedTurns("新建会话");
     clearRunView();
     history.length = 0;
     broadcast({ type: "reset", reason: "new", epoch: sessionEpoch, activeSessionId: null, ...(nonce ? { nonce } : {}) });
@@ -1461,6 +1708,7 @@ const server = http.createServer(async (req, res) => {
       activeSession = session;
       rememberActiveSession(session);
       sessionEpoch++;
+      clearQueuedTurns("切换会话");
       clearRunView();
       touchSessionIndex(session);
       history.length = 0;
@@ -1493,6 +1741,50 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // 冷归档：把某会话已封存段 gzip 移入 archive/（不影响读取）
+  if (route === "/api/sessions/archive" && req.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+    const id = String(body.id ?? "").trim();
+    if (!SESSION_ID_RE.test(id)) return json(res, 400, { error: "会话 id 不合法" });
+    if (currentRun) return json(res, 409, { error: "有运行正在进行，等它结束再归档" });
+    try {
+      const session = Session.load(id);
+      const result = session.archiveSegments();
+      dropSessionIndex(id);
+      broadcast({ type: "sessions/changed" });
+      return json(res, 200, { ok: true, id, ...result });
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  // 章节化：从旧会话 handoff 开新会话（Continue-As-New）
+  if (route === "/api/sessions/chapter" && req.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+    const id = String(body.id ?? "").trim();
+    if (!SESSION_ID_RE.test(id)) return json(res, 400, { error: "会话 id 不合法" });
+    if (currentRun) return json(res, 409, { error: "有运行正在进行，等它结束再开新章节" });
+    try {
+      const source = Session.load(id);
+      const chapter = Session.createChapter(source);
+      dropSessionIndex(id);
+      broadcast({ type: "sessions/changed" });
+      return json(res, 200, { ok: true, id: chapter.id, chapterOf: id, events: chapter.logLength });
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   // 删除：删 sessions/<id>.jsonl；删的是活动会话就回欢迎态
   if (route === "/api/sessions" && req.method === "DELETE") {
     const id = String(url.searchParams.get("id") ?? "").trim();
@@ -1505,9 +1797,15 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
     }
-    if (!fs.existsSync(file)) return json(res, 404, { error: `会话不存在：${id}` });
+    if (!fs.existsSync(file) && sessionLogPaths(id).length === 0) {
+      return json(res, 404, { error: `会话不存在：${id}` });
+    }
     try {
+      // 删除真源的所有段 + manifest + 压缩台账；封存段不能留下成为孤文件
+      for (const part of sessionLogPaths(id)) fs.rmSync(part, { force: true });
       fs.rmSync(file, { force: true });
+      fs.rmSync(sessionManifestPath(id), { force: true });
+      fs.rmSync(sessionLedgerPath(id), { force: true });
     } catch (err) {
       return json(res, 500, { error: `删除失败：${err instanceof Error ? err.message : String(err)}` });
     }
@@ -1515,6 +1813,7 @@ const server = http.createServer(async (req, res) => {
     if (activeSession?.id === id) {
       activeSession = undefined;
       sessionEpoch++;
+      clearQueuedTurns("删除当前会话");
       clearRunView();
       history.length = 0;
       broadcast({
@@ -1619,6 +1918,49 @@ const server = http.createServer(async (req, res) => {
         // 运行中再发任务有两种**正当**做法，前端要把选择摆给用户，而不是让消息悄悄消失
         hint: "要补充信息请用 /api/steer（会原样记入日志、让模型在下一步看到）；要打断请先 /api/stop",
       });
+    }
+  }
+
+  // 运行中排队（默认路径）：不插进当前轮，当前轮结束后自动开下一轮。
+  // 与 /api/steer 的区别：steer 会让模型在下一步看到（可能中途换题）；
+  // queue 保证"当前执行视图"和"后续对话"分开，符合用户直觉。
+  if (route === "/api/queue" && req.method === "POST") {
+    try {
+      const body = await readBody(req);
+      const text = String(body.task ?? "").trim();
+      if (!text) return json(res, 400, { error: "task 不能为空" });
+      const policyName = normalizePolicyName(String(body.policy ?? "readonly")) ?? "readonly";
+      touchHumanInput("web:queue");
+      const cfg = loadConfig({ policy: policyName });
+      const images = readIncomingImages(body.images, cfg);
+      const planMode = body.planMode === true;
+
+      if (!currentRun) {
+        const started = await startRun(text, policyName, images, planMode);
+        return json(res, 200, { ok: true, started: true, ...started });
+      }
+
+      const open = questionStateOf(currentRun.session).active.filter((q) => q.state === "open");
+      if (open.length > 0) {
+        return json(res, 409, {
+          error: "有提问正在等回答：请先回答它，不能把这句话排到下一轮",
+          hint: "Web 页面会把输入框里的话当作提问答案",
+        });
+      }
+      if (queuedTurns.length >= 5) {
+        return json(res, 429, { error: "排队已满（最多 5 条），等当前轮结束或先停掉" });
+      }
+      queuedTurns.push({ text, policy: policyName, planMode, images });
+      const position = queuedTurns.length;
+      broadcast({ type: "notice", level: "info", message: `已排队（第 ${position} 条），当前执行结束后自动提交` });
+      return json(res, 200, {
+        ok: true,
+        queued: true,
+        position,
+        hint: "当前轮结束后自动开下一轮，不会插进当前执行",
+      });
+    } catch (err) {
+      return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -1734,6 +2076,7 @@ const server = http.createServer(async (req, res) => {
     currentRun.approvals?.denyAll("用户在 Web 界面点了停止");
     currentRun.questions?.cancelAll("用户在 Web 界面点了停止，没有回答这个问题");
     currentRun.controller.abort("用户在 Web 界面点了停止");
+    clearQueuedTurns("用户停止了当前运行");
     broadcast({ type: "notice", level: "warn", message: "已请求取消当前运行" });
     return json(res, 200, { ok: true });
   }
@@ -1773,6 +2116,7 @@ function emptyMeter() {
 
 // 启动前连一次 MCP：失败只打印，不让整个服务起不来
 const bootCfg = loadConfig();
+
 if (bootCfg.lsp && Object.keys(bootCfg.lspServers).length > 0) {
   lspManager = createLspManager({ cwd: bootCfg.cwd, servers: bootCfg.lspServers, emit: (type, data) => broadcast({ type, ...data }) });
   for (const problem of lspManager.configuredProblems) {
@@ -1781,6 +2125,77 @@ if (bootCfg.lsp && Object.keys(bootCfg.lspServers).length > 0) {
 }
 // 浏览器（1.6）：和 CLI 同一条路径 —— 展开成 Playwright MCP 服务器配置。
 const bootAttachmentsStore = bootAttachments(bootCfg.cwd);
+
+// 长期员工 + 团队任务板：Host 级运行时，进程启动时按配置创建（跨 /api/run 存活）。
+let taskStore: TaskStore | undefined;
+let taskDispatcher: TaskDispatcher | undefined;
+let triggerService: TriggerService | undefined;
+if (bootCfg.staff.enabled) {
+  const staffLlm = new DeepSeekLlm({
+    baseUrl: bootCfg.baseUrl,
+    apiKey: bootCfg.apiKey,
+    idleTimeoutMs: bootCfg.llmIdleTimeoutMs,
+    ...(bootAttachmentsStore ? { attachments: bootAttachmentsStore } : {}),
+  });
+  const staffMemoryDir = bootCfg.memoryDir ? path.resolve(bootCfg.cwd, bootCfg.memoryDir) : MEMORY_DIR;
+  taskStore = new TaskStore({ emit: (type, data) => broadcast({ type, ...data }), defaultLeaseMs: bootCfg.staff.leaseMs });
+  staffRuntime = new StaffRuntime({
+    cfg: bootCfg,
+    llm: staffLlm,
+    emit: (type, data) => broadcast({ type, ...data }),
+    memoryDir: staffMemoryDir,
+    maxMembers: bootCfg.staff.maxMembers,
+    reportMaxChars: bootCfg.staff.reportMaxChars,
+    taskStore,
+    deliverToLeader: (text, source) => wakeLeaderWith(text, source),
+  });
+  taskDispatcher = new TaskDispatcher({
+    store: taskStore,
+    workers: staffRuntime.workerPool(),
+    emit: (type, data) => broadcast({ type, ...data }),
+    notifyLeader: (text) => staffRuntime!.queueLeaderNotice(text),
+    leaseMs: bootCfg.staff.leaseMs,
+    stallMs: bootCfg.staff.stallMs,
+    tickMs: bootCfg.staff.tickMs,
+    log: (line) => console.log(line),
+  });
+  staffRuntime.setDispatcher(taskDispatcher);
+  taskDispatcher.start();
+  // 触发层（阶段 A）：文件投递箱 / webhook / 定时器 → 任务板 → 派发器
+  if (bootCfg.triggers.enabled) {
+    triggerService = new TriggerService({
+      taskStore,
+      kick: () => taskDispatcher?.kick(),
+      emit: (type, data) => broadcast({ type, ...data }),
+      maxEventsPerMinute: bootCfg.triggers.maxEventsPerMinute,
+      pollMs: bootCfg.triggers.pollMs,
+      timerTickMs: bootCfg.triggers.timerTickMs,
+      log: (line) => console.log(line),
+    });
+    triggerService.start();
+  }
+  const staffCount = staffRuntime.list().length;
+  const pendingTasks = taskStore.list({ status: ["pending", "working", "claimed"] }).length;
+  broadcast({
+    type: "notice",
+    level: "info",
+    message: `员工已启用：${staffCount} 人在册 · 任务板 ${pendingTasks} 个未结束（左侧可查看）`,
+  });
+  // 员工权限：与主 agent 相同的**能力**（全写、全工具），会话隔离。
+  broadcast({
+    type: "notice",
+    level: "info",
+    message: `员工权限：policy=${bootCfg.staff.policy} · 沙箱 ${bootCfg.sandboxMode}（与主会话同能力；仅会话隔离）`,
+  });
+  if (bootCfg.staff.policy === "ask") {
+    broadcast({
+      type: "notice",
+      level: "warn",
+      message: "staff.policy=ask：员工无人值守，会一直等不到批准（建议 allow / readonly）",
+    });
+  }
+}
+
 const browserExpanded = bootCfg.browserUse.enabled ? expandBrowserUse(bootCfg.browserUse, bootCfg.cwd) : undefined;
 if (browserExpanded?.problem) {
   broadcast({ type: "notice", level: "warn", message: `浏览器配置有问题：${browserExpanded.problem}` });
@@ -1807,6 +2222,8 @@ if (Object.keys(bootMcpServers).length > 0) {
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
+    triggerService?.stop();
+    taskDispatcher?.stop();
     for (const client of mcp.clients) void client.close();
     void closeAllShellSessions();
     void closeAllJobRegistries();

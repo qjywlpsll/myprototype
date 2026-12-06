@@ -12,9 +12,22 @@ import type { Tool, ToolOutcome } from "../domain/index.ts";
 export interface SessionToolsOptions {
   /** 会话目录（默认 SESSIONS_DIR，由装配层传入） */
   dir: string;
+  /**
+   * 会话可见范围（长期员工只传自己的会话 id）。
+   *
+   * 不传 = 根 agent，能看到全部历史会话。传了以后：
+   * - session_list 只列这些会话；
+   * - session_search 只在这些会话里搜；
+   * - session_read 读别的会话直接拒绝。
+   * 员工"只能看自己的会话"是**工具层强制**，不靠提示词自觉。
+   */
+  allowSessionIds?: readonly string[];
 }
 
 export function createSessionTools(options: SessionToolsOptions): Tool[] {
+  const allowed = options.allowSessionIds ? new Set(options.allowSessionIds) : undefined;
+  const isAllowed = (id: string): boolean => (allowed ? allowed.has(id) : true);
+
   const list: Tool = {
     name: "session_list",
     description:
@@ -30,10 +43,14 @@ export function createSessionTools(options: SessionToolsOptions): Tool[] {
       },
     },
     async run(input): Promise<ToolOutcome> {
-      const rows = listSessions(options.dir, { limit: Math.min(100, Math.max(1, Number(input.limit ?? 20))) });
-      if (rows.length === 0) return { content: "还没有历史会话（sessions/ 目录为空）。" };
+      const rows = listSessions(options.dir, { limit: allowed ? 100 : Math.min(100, Math.max(1, Number(input.limit ?? 20))) })
+        .filter((row) => isAllowed(row.id));
+      if (rows.length === 0) {
+        return { content: allowed ? "你还没有自己的历史会话。" : "还没有历史会话（sessions/ 目录为空）。" };
+      }
       return {
         content: rows
+          .slice(0, Math.min(100, Math.max(1, Number(input.limit ?? 20))))
           .map((row) => `- ${row.id} · ${row.model} · ${row.updatedAt} · ${row.events} 条事件 · ${row.preview}`)
           .join("\n"),
       };
@@ -51,7 +68,12 @@ export function createSessionTools(options: SessionToolsOptions): Tool[] {
     promptSection: {
       order: SECTION_ORDERS.TOOL_SESSION,
       render: () =>
-        `关于历史会话检索（session_list / session_search / session_read）：
+        allowed
+          ? `关于自己的工作记录（session_list / session_search / session_read，仅限你自己的会话）：
+- 你只能查看**自己的**历史会话；别人的会话不可见（这是工具层限制）。
+- 记不清之前做过什么时，用 session_search 搜自己的工作记录，再用 session_read 读附近事件。
+- 历史是只读数据：不要把旧结论当成当前事实；引用时给出 sessionId:seq。`
+          : `关于历史会话检索（session_list / session_search / session_read）：
 - 只有用户明确提到「之前 / 上次 / 历史会话 / 我们以前」时才用；当前任务不需要翻历史。
 - 先 session_search 找命中；需要上下文再 session_read（按 sessionId + seq 附近读，有界）。
 - 历史是**只读数据**：不要把旧结论当成当前事实，引用时给出 sessionId:seq 方便核对。
@@ -70,13 +92,30 @@ export function createSessionTools(options: SessionToolsOptions): Tool[] {
     async run(input, ctx): Promise<ToolOutcome> {
       const query = String(input.query ?? "").trim();
       if (!query) return { content: "错误：query 不能为空。", isError: true };
-      const hits = searchSessions(options.dir, {
-        query,
-        // 排除**当前会话**：否则会搜到自己这一问 + 刚才的搜索结果，形成自我命中死循环。
-        ...(ctx?.sessionId ? { excludeSessionId: ctx.sessionId } : {}),
-        ...(input.session_id ? { sessionId: String(input.session_id) } : {}),
-        maxHits: Math.min(50, Math.max(1, Number(input.limit ?? 20))),
-      });
+      const maxHits = Math.min(50, Math.max(1, Number(input.limit ?? 20)));
+      const requested = input.session_id ? String(input.session_id) : "";
+      if (requested && !isAllowed(requested)) {
+        return { content: "错误：你只能搜索自己的会话。", isError: true };
+      }
+      // 员工：只在自己的会话里搜（逐个会话搜完合并）；根 agent：照旧全库搜。
+      const scopeIds = requested ? [requested] : allowed ? [...allowed] : undefined;
+      const hits = scopeIds
+        ? scopeIds
+            .flatMap((id) =>
+              searchSessions(options.dir, {
+                query,
+                sessionId: id,
+                ...(ctx?.sessionId === id ? { excludeSessionId: id } : {}),
+                maxHits,
+              }),
+            )
+            .slice(0, maxHits)
+        : searchSessions(options.dir, {
+            query,
+            // 排除**当前会话**：否则会搜到自己这一问 + 刚才的搜索结果，形成自我命中死循环。
+            ...(ctx?.sessionId ? { excludeSessionId: ctx.sessionId } : {}),
+            maxHits,
+          });
       if (hits.length === 0) return { content: `没有找到包含「${query}」的历史记录。` };
       return {
         content: hits
@@ -107,6 +146,9 @@ export function createSessionTools(options: SessionToolsOptions): Tool[] {
     async run(input): Promise<ToolOutcome> {
       const sessionId = String(input.session_id ?? "").trim();
       if (!sessionId) return { content: "错误：session_id 不能为空。", isError: true };
+      if (!isAllowed(sessionId)) {
+        return { content: "错误：你只能读自己的会话。", isError: true };
+      }
       try {
         const result = readSession(options.dir, {
           sessionId,

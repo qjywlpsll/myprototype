@@ -25,3 +25,13 @@ dist/
 Thumbs.db
 .idea/
 .vscode/
+
+# 记忆/大对象/备份/密钥备份：绝不入库
+/memory/
+/blobs/
+/memory_backup_*/
+/sessions_backup_*/
+/config.json.bak-*
+
+# 探针脚本（临时）
+/_dy_tmp/probe/*.mjs

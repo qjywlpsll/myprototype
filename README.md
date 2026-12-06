@@ -103,6 +103,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | 知识 | `skill` · `anchor`（约束锚点）                                                                    | 技能只有一行目录进提示词，正文按需加载                                                                                                                                                            |
 | 历史 | `session_list` `session_search` `session_read`                                                   | 原始检索，**不是**"记住结论"的长期记忆                                                                                                                                                      |
 | 编排 | `subagent` / `subagent_fork` / `workflow` · `send_message` / `interrupt_agent`              | 子代理跑自己的 loop；`tools` 可再收窄工具面；报告转交前**审核**（`subagentReview`，默认开），超长报告落盘 `sessions/subagent-output/`；`workflow` 跑在 `node --permission` 子进程 |
+| 员工 | `staff_hire` / `staff_list` / `staff_message` / `staff_status` / `staff_retire`（默认关闭） | 长期成员：独立会话/日志/记忆；空闲零成本；**只有员工决定汇报时**才给 leader 发消息；员工只能看自己的会话（见 §4.5） |
 | 外部 | `mcp__<server>__<tool>`                                                                              | 只有 **stdio**；只有 tools（prompts/resources 没做）                                                                                                                                        |
 
 ### 4.2 两组模式轴（最容易搞混）
@@ -110,7 +111,10 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | 轴                | 取值                                                                            | 管什么                                                 | 默认                                   |
 | ----------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------- |
 | **policy**  | `readonly` / `ask` / `allow` / `trust`                                   | 工具**能不能做**（按 risk：read/write/exec/net） | `ask`                                |
-| **sandbox** | `read-only` / `workspace-write` / `danger-full-access` + `sandboxShell` | 命令**在哪跑**（OS 级隔离）                      | `read-only` + `sandboxShell: true` |
+| **sandbox** | `read-only` / `workspace-write` / `danger-full-access` + `sandboxShell` | 命令**在哪跑**（OS 级隔离）                      | `workspace-write` + `sandboxShell: false` |
+
+> 默认写成"能干活"：主会话与员工都能写工作区、都能跑 shell（`sandboxShell: false` = 审批即边界）。
+> 想安静只读就**这一次**加 `--sandbox read-only`——那是用户自己的模式，不会外溢给员工或子代理。
 
 **这两条不是一回事**：policy 描述"工具本身的直接副作用"，sandbox 描述"进程被关在什么笼子里"。
 
@@ -132,7 +136,9 @@ danger-full-access → 放行（backend=none）
 ```
 
 原生 Windows 没有零依赖沙箱后端（DSH 要 koffi FFI，Claude 直接不支持），所以受限模式 **fail-closed**：不给假的隔离。
-要在这台机器上跑 shell，要么 `sandboxShell: false`（**审批即边界**），要么 `danger-full-access`。
+**默认 `sandboxShell: false`** 让 shell 在 Windows 上可用（**审批即边界**）；要真隔离就得
+`danger-full-access` + 自己承担后果，或换 Linux/macOS（`sandboxShell: true` 走 bwrap / sandbox-exec）。
+文件类工具（`write_file` 等）不受这条影响：`workspace-write` 的**工作区围栏照常生效**。
 
 > 一句话：**在 Windows 上，shell 的边界是"审批 + 你的判断"，不是操作系统隔离。**
 
@@ -140,7 +146,7 @@ danger-full-access → 放行（backend=none）
 
 - **单用户单会话**：没有多租户、没有鉴权、没有并发用户隔离。
 - **Web 每次运行是独立 session，没有 resume**；CLI `--resume` 只恢复历史，**不恢复**提问通道/运行态/armed goal。
-- **没有长期记忆**：只有"读历史原文"的检索，没有"提炼成结论"的记忆层。
+- **长期记忆是分层的，不是"没有"**：L1 原子事实 / L2 场景记忆 / L3 身份画像（见 §4.7）；但自动积累依赖压缩触发与阈值，不会每轮都写。
 - **无 PTY / 无交互 stdin**：跑不了 REPL 式调试器；前台命令超时就是杀。
 - **沙箱只覆盖 workflow**：文件级真隔离，但**不限制网络**；不保护 `run_shell`。
 - **MCP 只有 stdio + tools**，无重连、无 OAuth、无 `tools/list_changed`；**LSP 只有 stdio**。
@@ -164,6 +170,92 @@ danger-full-access → 放行（backend=none）
 | MCP / LSP 子进程         | **不是**                   | 环境清洗（剔除 `KEY/PASSWORD/SECRET/TOKEN` + `HARNESS_*`），但仍继承父进程的文件权限 |
 | 联网外发                 | 部分                             | 只能抓会话中出现过的 URL（防外泄）；服务端拒私有地址（实测 `127.0.0.1` → 403）        |
 | 日志                     | 不是                             | 完整记录命令与输出 → **别把密钥放进命令**                                         |
+
+### 4.5 长期员工（staff，默认关闭）
+
+主 agent 可以雇"长期小弟"：每个员工有**独立会话、独立日志、独立记忆**，空闲零成本、收到消息才醒；员工自己也能开子代理（结果只回员工会话）。
+
+- **开启**：`config.json` 里 `"staff": { "enabled": true }`（或 `HARNESS_STAFF=1`）。默认关闭。
+- **leader 工具**：`staff_hire` / `staff_list` / `staff_message` / `staff_status` / `staff_retire`（只在主级注册）。
+- **汇报规则**：员工只在**自己决定汇报**时调用 `staff_report` 给 leader 发消息；leader 空闲时汇报先排队，下一轮开始前注入。leader 不轮询。
+- **Web 左侧「员工」区**：点开是只读的**独立会话**（复用 `/api/sessions/history`）；员工会话不进普通会话列表；查看时下一条消息仍发给 leader。
+- **权限边界**：员工只能看**自己的**会话（`session_*` 工具层强制）；记忆按员工内部 id 分作用域，只能读写自己的，不能写 L3 身份画像。
+- **权限 = 主 agent**（只是**会话隔离**）：员工与主会话**同能力**——可读写文件、可执行命令，默认 `workspace-write`。`staff.policy` 默认 `allow`，**不继承主会话的 `policy`**（主会话的 `readonly` 只是"用户自己这一轮别乱动"，不是员工的默认）。
+- **工具面不按角色收窄**：`research` / `sales` 等角色是**岗位说明**（系统提示词），不是能力缩小——一个研究员工照样要写笔记、跑复现脚本。真正要限能力的是**一次性子代理**（见下）。
+- **配置**：`staff.policy`（默认继承主 `policy`）、`staff.maxMembers=0`（不限人数，由 leader 决定）、`staff.maxParallelSubagents`、`staff.reportMaxChars`。
+- **CLI**：`/staff [list|hire <名字> <角色> [第一件事]|say <名字> <任务>|fire <名字>]`；`--list` 会隐藏员工会话并提示用 `/staff` 查看。
+
+#### 子代理的沙箱由**授予**决定
+
+主会话和员工**默认全局可写**（`workspace-write`），用起来顺手；需要收窄能力时，在**创建子代理那一刻**授予。
+`subagent` / `subagent_fork` 可带 `sandbox`（`read-only` / `workspace-write` / `danger-full-access`）：
+
+| 创建者当前能力 | 授予 | 子代理实际得到 |
+| --- | --- | --- |
+| `workspace-write` | 不传 | `workspace-write`（继承） |
+| `workspace-write` | `read-only` | `read-only`（例如派个只读检索子代理） |
+| `workspace-write` | `danger-full-access` | `workspace-write`（**不能提权**） |
+| `read-only` | 任意 | `read-only` |
+
+三级同理：员工 → 其子代理 → 孙代理，逐级只能收窄。实现是 `narrowerMode(父级生效模式, 授予)`。
+
+**只读是"用户自己的模式"，不是员工的默认**：`--sandbox read-only` 或 `readonly` 策略只影响当前这次会话，
+它既不改变员工的能力，也不会让子代理跟着变成只读（除非创建时显式授予 `read-only`）。
+
+#### 任务板与派发器（staff 模式下）
+
+主 agent 不再"喊一嗓子"派活，而是把任务写进**宿主级任务板**；由宿主里的**派发器**在员工空闲时自动投递：
+
+- leader 工具：`task_create` / `task_list` / `task_get` / `task_verify` / `task_cancel`（任务必带验收标准；可指定 assignee、依赖、写域、`verify=true`、token 预算）。
+- 员工工具：`task_ack`（带 token + 证据）/ `task_fail` / `task_progress` / `task_list` / `task_get`（只能看自己的）。
+- 派发器：claim（CAS + 租约 + token）→ 唤醒员工 → ack/fail；本轮结束没 ack = 未交付，自动回池重派；租约超时/执行者离线自动回收；**停滞检测**（员工在跑但超 `stallMs` 没进度 → 回收并中断）；**写域冲突**（两个任务改同一片文件时串行派发）；**token 记账/预算**（超预算停止并通知）；超次数进 dead 并通知 leader；依赖完成后立刻解锁下游。
+- **验收**：任务可标 `verify=true`；员工 ack 后进入 `review`，leader 用 `task_verify` 逐条对照验收标准（ok=false 退回重做，通过才 completed/解锁下游）。
+- 默认参数（`config.json` 的 `staff` 可调）：租约 `leaseMs` 15 分钟、停滞 `stallMs` 22.5 分钟、兜底对账 `tickMs` 60 秒、任务文件在 `sessions/team/tasks/`。
+- Web 右侧「任务板」卡、CLI `/tasks` 可看状态；任务状态机对齐 A2A（pending/working/input-required/completed/failed…，内部另有 review/dead）。
+
+#### 触发层（阶段 A）：让 AI "被事情叫醒"
+
+`staff` 开启后，宿主还会启用**触发层**（`config.triggers`，默认开）。三条生产者，全部**只产任务、不直接调模型**：
+
+1. **文件投递箱**：往 `sessions/inbox/` 丢 `.md` / `.json` 文件即可。处理完会移到 `inbox/processed/`（规则门拒绝/失败移到 `inbox/failed/`）。
+   - Markdown 格式：`# 标题` + `## 目标` + `## 验收标准`（必填），可选 `## 执行者` / `## 角色` / `## 写域` / `## 验收方式`（写 `leader` 表示需要 leader `task_verify`）。
+   - JSON 格式：`{ "title", "description", "acceptance": [], "assignee"?, "role"?, "verify"?, "token_budget"?, "write_scopes"? }`。
+   - 幂等：按**文件内容指纹**去重；同一内容重复投递只处理一次。
+2. **Webhook**：`POST /api/hooks/task`，必须带 `config.triggers.webhookToken`（或 `HARNESS_TRIGGER_TOKEN`）：
+   ```powershell
+   $body = @{ title='…'; description='…'; acceptance=@('…'); assignee='小明' } | ConvertTo-Json -Depth 3
+   Invoke-RestMethod 'http://127.0.0.1:7317/api/hooks/task' -Method Post `
+     -Headers @{ 'x-trigger-token'='你的token' } -ContentType 'application/json; charset=utf-8' `
+     -Body ([Text.Encoding]::UTF8.GetBytes($body))
+   ```
+   同一 body 幂等；不配 token 时接口默认 401（安全默认）。
+3. **定时生产者**：leader 用 `trigger_timer_create`（`every_minutes` 周期，或 `at` 一次性 ISO），到点**只写任务板**，不是"到点自检"；列表/取消用 `trigger_timer_list` / `trigger_timer_cancel`。
+
+规则门：任务书必须能解析出 `title + description + acceptance`，否则事件标 `ignored` 并记录原因（不烧 token）。频控默认 30 条/分钟。触发结果可在 Web 右侧「触发器」卡、`trigger_list` 工具、CLI `/triggers` 查看。
+
+配置（`config.json`）：
+
+```json
+"triggers": {
+  "enabled": true,
+  "webhookToken": "",
+  "maxEventsPerMinute": 30,
+  "pollMs": 5000,
+  "timerTickMs": 10000
+}
+```
+
+注意：阶段 A 只做"触发 → 任务 → 员工"；**leader 自己还不会被自动唤醒**（阶段 B）。所以需要 leader 决策/验收的事，会在任务板里等你的下一条消息。
+
+#### 记忆自动积累（L1 → L2）
+
+- **触发**：压缩（手动/自动）把原文从 surface 遮蔽时，宿主调用 `distill`，从被遮蔽的 L0 原文提取**原子事实**。
+- **L1**：默认进候选池（`memory/L1-candidates.jsonl`）；同一事实被独立蒸馏 ≥2 次自动转正（也可用 `memory_promote` 手动批量/按重复次数晋升）。
+- **L2**：L1 写完后按 `client`（客户 / 项目 / 研究方向短名）聚合；新场景 ≥3 条、已有场景 ≥2 条未吸收事实时，调用一次模型合成/更新 `memory/L2/<role>/<client>.md`，固定小节：场景与目标 / 做过什么 / 最后结果 / 最重要的链路与关键结论 / 下一步；写完后把这批 L1 转正并标记 `absorbed`（检索降权）。
+- **L3**：仍手动，`memory_write_l3` 需要用户明确同意。
+- **规则门/成本**：没有 client 或不足阈值不调合成模型；合成失败只跳过、不写半篇 L2，也不影响压缩；一次最多合成 3 个场景。
+- **配置**：`memoryDistillOnCompact`（默认 true）、`memoryAutoL2`（默认 true）、`memoryL2MinFacts`（默认 3）；环境变量 `HARNESS_MEMORY_DISTILL_ON_COMPACT` / `HARNESS_MEMORY_AUTO_L2` / `HARNESS_MEMORY_L2_MIN_FACTS` 可覆盖。
+- **观测**：`memory_status` 看 L1/L2 计数；日志里 `memory/distill`、`memory/l2` 事件（Web 通过 SSE 收到）。
 
 ---
 
@@ -198,6 +290,9 @@ node src/main.ts --resume s_xxxx           # 继续某个会话
 /anchors    # 约束锚点
 /prompt     # 系统提示词段位
 ```
+
+- **系统提示词是段位化的**（`src/core/system-prompt.ts`）：身份 → 任务级纪律（委派/做事原则/风险判断/工具纪律/验证/排障/上下文/提问）→ 编码流程 → 各工具自带说明 → 输出规范/汇报节奏。`/prompt` 会列出每段 id 与字符数；2026-12-05 起纪律段共 10 段，约 2.6k 字符（注入前的对照与来源见 `research/mod-plan/prompt-injection/`）。
+- 纪律段按能力条件渲染：没有 `run_shell` 用"无命令验证"版、没有 `ask_user` 用"先假设再说明"版、关闭压缩/剪枝后"上下文纪律"整段消失。
 
 - 事件类型很全：`turn/*` `step/*` `user/message` `assistant/message` `tool/call|result` `compaction/*` `prune/*` `subagent/*` `workflow/*` `goal/*` `todo/write` `runtime/context` `ask/*` 等；
 - **日志里有事件 ≠ 模型能看到**：只有 `system/message`、`user/message`、`assistant/message`、`tool/result`、`developer/message`（以及约束锚点）能进 surface；
