@@ -70,7 +70,8 @@ export function printHelp(): void {
       --plan             以计划模式开始（只读调研；提交计划待批准）
       --sandbox <mode>   沙箱：read-only | workspace-write | danger-full-access
 
-REPL: /tools /prompt /stats /surface /anchors /agents /sessions /policy /model /exit
+REPL: /help /tools /prompt /stats /surface /anchors /agents /staff /tasks /triggers
+      /sessions /chapter /archive /policy /model /sandbox /plan /exit
 `);
 }
 
