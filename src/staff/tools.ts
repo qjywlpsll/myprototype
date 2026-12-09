@@ -15,6 +15,7 @@ export interface StaffController {
   send(nameOrId: string, text: string): { ok: boolean; message: string };
   status(nameOrId: string): Employee | undefined;
   retire(nameOrId: string): { ok: boolean; message: string };
+  rebind(nameOrId: string, target: string): { ok: true; employee: Employee } | { ok: false; error: string };
 }
 
 export function createStaffTools(controller: StaffController): Tool[] {
@@ -147,5 +148,38 @@ export function createStaffTools(controller: StaffController): Tool[] {
     },
   };
 
-  return [hire, list, message, status, retire];
+  const rebind: Tool = {
+    name: "staff_rebind",
+    description:
+      "改员工的汇报对象（leader 会话）。target 传 \"active\" 表示跟随当前活动主会话（新开会话自动跟过去）；" +
+      "传具体 session id 表示固定投递到那个会话（不是当前会话时先持久排队，等它下一轮注入）。" +
+      "用于用户新开会话后，指定员工向哪个人格/会话汇报。" +
+      "（跨会话定向投递由 Web 宿主支持；CLI 单进程仍投给当前 leader。）",
+    risk: "read",
+    isConcurrencySafe: () => false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        name: { type: "string", description: "员工显示名或内部 id" },
+        target: {
+          type: "string",
+          description: "\"active\" = 跟随当前会话；或一个主会话 id（sessions/s_*.jsonl 的 id）",
+        },
+      },
+      required: ["name", "target"],
+    },
+    async run(input): Promise<{ content: string; isError?: boolean }> {
+      const result = controller.rebind(String(input.name ?? "").trim(), String(input.target ?? ""));
+      if (!result.ok) return { content: `改绑失败：${result.error}`, isError: true };
+      const target = result.employee.reportTo ?? "active";
+      return {
+        content:
+          `已把「${result.employee.name}」的汇报对象改为：${target === "active" ? "跟随当前会话" : target}` +
+          (target === "active" ? "（新开会话会自动跟过去）" : "（不是当前会话时，汇报会排队等该会话下一轮）"),
+      };
+    },
+  };
+
+  return [hire, list, message, status, retire, rebind];
 }

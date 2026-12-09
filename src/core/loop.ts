@@ -143,6 +143,11 @@ export interface AgentOptions {
   }) => void;
   /** 父级 agent id（子代理/员工身份段位用）。 */
   parentId?: string;
+  /**
+   * 主 agent 是否按"调度者"定位（只调度、不自己做开发/测试）。
+   * 只影响系统提示词，不删工具；缺省 false。
+   */
+  leadCoordinator?: boolean;
   /** 委派深度，根为 0。 */
   depth?: number;
   /**
@@ -230,6 +235,8 @@ export class Agent {
   private readonly systemPromptRegistry?: SystemPromptRegistry;
   private readonly systemPromptOverride?: string;
   private readonly parentId?: string;
+  /** 主 agent 的调度者定位（只影响提示词） */
+  private readonly leadCoordinator: boolean;
   /** 压缩完成后的回调（记忆蒸馏挂这里；装配层负责真正的异步工作） */
   private readonly onCompacted?: (info: { session: Session; shadowedSeqs: number[]; regions: number }) => void;
   /** 上一次准入的系统提示词文本（内容不变就不重复落盘） */
@@ -300,6 +307,7 @@ export class Agent {
     this.systemPromptRegistry = opts.systemPrompt;
     this.systemPromptOverride = opts.systemPromptOverride;
     this.parentId = opts.parentId;
+    this.leadCoordinator = opts.leadCoordinator === true;
     this.onCompacted = opts.onCompacted;
     this.reqCfg = { model: opts.model, maxTokens: opts.maxTokens, temperature: opts.temperature };
     this.signal = opts.signal;
@@ -800,6 +808,7 @@ export class Agent {
       features: {
         compaction: this.compactThreshold > 0,
         pruneResults: this.pruneThreshold > 0,
+        leadCoordinator: this.leadCoordinator,
       },
     });
   }

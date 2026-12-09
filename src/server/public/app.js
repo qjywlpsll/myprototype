@@ -1660,6 +1660,7 @@ async function deleteSession(id) {
 // ─────────────────────── 抽屉（窄屏） ───────────────────────
 
 function openDrawer(el) {
+  if (typeof closeMemoryPanel === "function") closeMemoryPanel();
   closeDrawers();
   el.classList.add("open");
   const backdrop = $("drawerBackdrop");
@@ -1874,6 +1875,11 @@ function routeAgentEvent(e) {
  * 3. 正常主会话：员工的事件**不进** leader 时间线（否则员工的工作会刷屏），只留一条汇报提示。
  */
 function render(e) {
+  // 记忆层事件（蒸馏/合成/L3 保存）只刷新看板，不进聊天时间线
+  if (typeof e.type === "string" && e.type.startsWith("memory/")) {
+    if (memoryOpen) void refreshMemoryPanel();
+    return;
+  }
   if (e.type === "staff/changed") {
     void loadStaff();
     return;
@@ -2755,7 +2761,10 @@ function wireUI() {
   staffViewBack?.addEventListener("click", () => void exitStaffView());
   $("menuBtn").addEventListener("click", () => openDrawer($("sessionbar")));
   $("sideToggle").addEventListener("click", () => openDrawer($("sidePanel")));
-  $("drawerBackdrop").addEventListener("click", closeDrawers);
+  $("drawerBackdrop").addEventListener("click", () => {
+    closeDrawers();
+    closeMemoryPanel();
+  });
 }
 
 // ─────────────────────── 长期员工（左侧） ───────────────────────
@@ -2956,6 +2965,681 @@ function renderTriggers() {
           .join("");
 }
 
+// ─────────────────────── 记忆看板 ───────────────────────
+//
+// 右侧覆盖面板：L3 身份（可编辑）/ L2 场景 / L1 关键词+结论 / 技能沉淀 / 员工。
+// 数据走 /api/memory/*；级联是 L2.sourceL1Ids → L1.id → L1.sourceSeqs → L0 原文。
+// 面板打开时才拉数据，15s 刷新；memory/* 事件到达时也刷新（不进聊天时间线）。
+
+const memoryPanelEl = $("memoryPanel");
+const memoryBodyEl = $("memoryBody");
+const memoryScopeEl = $("memoryScope");
+const memoryScopeLabelEl = $("memoryScopeLabel");
+
+let memoryOpen = false;
+let memoryTab = "l3";
+let memoryScope = "team";
+let memoryStateData = null;
+let memoryL1Loaded = false;
+let memoryCraftLoaded = false;
+let memoryL1Items = [];
+let memoryL1Counts = null;
+let memoryL1Query = "";
+let memoryL1Kind = "";
+let memoryL1Status = "all";
+let memorySceneId = null;
+let memorySceneData = null;
+let memoryTraceId = null;
+let memoryTraceData = null;
+let memoryCraftItems = [];
+let memoryCraftEntry = null;
+let memoryCraftQuery = "";
+let memorySessions = [];
+
+function memoryEsc(value) {
+  return escapeHtml(value);
+}
+
+function memoryChip(value, attr = "data-mem-kw") {
+  const text = String(value ?? "").trim();
+  if (!text) return "";
+  return `<span class="mem-chip" ${attr}="${memoryEsc(text)}">${esc(text)}</span>`;
+}
+
+function memoryKindBadge(item) {
+  return item.kind === "keyword"
+    ? '<span class="mem-badge">关键词</span>'
+    : '<span class="mem-badge ok">结论</span>';
+}
+
+function memoryStatusBadges(item) {
+  const out = [];
+  if (item.candidate) out.push('<span class="mem-badge warn">候选</span>');
+  if (item.absorbed) out.push('<span class="mem-badge">已吸收</span>');
+  if (item.invalid) out.push('<span class="mem-badge bad">已失效</span>');
+  return out.join("");
+}
+
+function memoryTraceBox(id) {
+  if (!memoryTraceData || memoryTraceId !== id) return "";
+  const data = memoryTraceData;
+  const l1Part =
+    data.layer === "l2" && Array.isArray(data.l1) && data.l1.length
+      ? `<div class="mem-meta">L1 来源（${data.l1.length} 条，${data.cascade === "client-fallback" ? "旧数据按 client 回退关联" : "id 级联"}）</div>` +
+        data.l1
+          .map(
+            (item) =>
+              `<div class="mem-card"><div class="mem-row">${memoryKindBadge(item)}<span>${esc(item.text)}</span></div>` +
+              (item.keywords && item.keywords.length
+                ? `<div class="mem-chips">${item.keywords.map((k) => memoryChip(k)).join("")}</div>`
+                : "") +
+              `</div>`,
+          )
+          .join("")
+      : "";
+  const spans = Array.isArray(data.l0) ? data.l0 : [];
+  const l0Part = spans.length
+    ? spans
+        .map((span) => {
+          const lines = (span.lines || [])
+            .map((line) => `[${line.seq}] ${line.type}: ${line.text}`)
+            .join("\n");
+          return (
+            `<div class="mem-trace"><div class="mem-meta">L0 · ${esc(span.session)} · seq ${span.start}..${span.end}` +
+            `${span.missing ? "（会话文件缺失）" : ""}${span.truncated ? "（已截断）" : ""}</div>` +
+            `<pre class="mem-pre">${esc(lines || "（这个区间没有可读的文本事件）")}</pre></div>`
+          );
+        })
+        .join("")
+    : '<div class="mem-meta">没有可读的 L0 原文（可能只包含工具调用，或会话文件已被删除）。</div>';
+  return `<div class="mem-trace"><div class="mem-meta">溯源：${esc(data.layer)} · ${esc(data.id)}</div>${l1Part}${l0Part}</div>`;
+}
+
+function renderMemoryLoading() {
+  memoryBodyEl.innerHTML = '<div class="memory-empty">加载中…</div>';
+}
+
+function renderMemoryError(message) {
+  memoryBodyEl.innerHTML = `<div class="memory-empty">读取失败：${esc(message)}</div>`;
+}
+
+function renderMemoryL3() {
+  const data = memoryStateData;
+  if (!data) return renderMemoryLoading();
+  const l3 = data.l3 || { text: "", chars: 0, maxChars: 1200, history: [] };
+  const history = (l3.history || [])
+    .map((entry) => `<div class="mem-meta">${esc(entry.at)} · ${entry.chars} 字 · ${esc(entry.reason || "")}</div>`)
+    .join("");
+  memoryBodyEl.innerHTML =
+    `<div class="mem-row"><span class="mem-meta">L3 身份与当前阶段 · ${l3.chars} / ${l3.maxChars} 字 · 保存即写入 L3-history</span></div>` +
+    `<textarea id="memL3Text" class="mem-textarea" spellcheck="false">${esc(l3.text || "")}</textarea>` +
+    `<div class="mem-actions">` +
+    `<button id="memL3Save" class="btn ghost" type="button">保存 L3</button>` +
+    `<span id="memL3Msg" class="mem-hint"></span>` +
+    `</div>` +
+    `<div class="mem-hint">画像只写「我是谁 / 我们是什么关系 / 当前在哪个阶段」；细节放 L2，硬规则放 anchor。甲维斯有权通过 memory_write_l3 直接更新。</div>` +
+    (history ? `<div class="mem-meta" style="margin-top:12px">最近改动</div>${history}` : "");
+}
+
+function renderMemorySceneDetail() {
+  const data = memorySceneData;
+  if (!data) return renderMemoryLoading();
+  const meta = data.meta || {};
+  const keywords = (meta.keywords || []).map((k) => memoryChip(k)).join("");
+  const linked = (data.l1 || [])
+    .map((item) => {
+      const chips = (item.keywords || []).map((k) => memoryChip(k)).join("");
+      return (
+        `<div class="mem-card"><div class="mem-row">${memoryKindBadge(item)}<span class="mem-title">${esc(item.text)}</span>` +
+        `${memoryStatusBadges(item)}<span style="flex:1"></span>` +
+        `<button class="btn ghost" type="button" data-mem-trace="${memoryEsc(item.id)}">回溯 L0</button></div>` +
+        (item.note ? `<div class="mem-meta">${esc(item.note)}</div>` : "") +
+        (chips ? `<div class="mem-chips">${chips}</div>` : "") +
+        (memoryTraceId === item.id ? memoryTraceBox(item.id) : "") +
+        `</div>`
+      );
+    })
+    .join("");
+  memoryBodyEl.innerHTML =
+    `<div class="mem-actions" style="margin-top:0"><button class="btn ghost" type="button" data-mem-back-l2="1">← 返回场景列表</button></div>` +
+    `<div class="mem-row" style="margin-top:8px"><span class="mem-title">${esc(meta.title || meta.id)}</span>` +
+    `<span class="mem-badge">r${esc(meta.revision ?? 1)}</span>` +
+    `${meta.retiredAt ? '<span class="mem-badge warn">已退役</span>' : ""}` +
+    `<span class="mem-meta">${esc(meta.role || "")} / ${esc(meta.client || "")} · 更新 ${esc(meta.updatedAt || "")}</span></div>` +
+    (keywords ? `<div class="mem-chips">${keywords}</div>` : "") +
+    `<div class="mem-meta">${data.cascade === "client-fallback" ? "来源 L1：旧数据没有 sourceL1Ids，按 role+client 回退关联（非 id 级联）" : `来源 L1：${(data.l1 || []).length} 条 id 级联`}</div>` +
+    `<div class="mem-pre" style="font-family:inherit;white-space:normal">${renderMarkdown(data.content || "")}</div>` +
+    `<div class="mem-meta" style="margin-top:10px">关联 L1（点击「回溯 L0」看原文）</div>` +
+    `<div class="mem-list">${linked || '<div class="mem-hint">这篇场景没有可关联的 L1。</div>'}</div>`;
+}
+
+function renderMemoryL2() {
+  const data = memoryStateData;
+  if (!data) return renderMemoryLoading();
+  if (memorySceneId) return renderMemorySceneDetail();
+  const scenes = data.scenes || [];
+  if (!scenes.length) {
+    memoryBodyEl.innerHTML = '<div class="memory-empty">这个作用域还没有 L2 场景记忆。压缩后会从关键词/结论自动合成。</div>';
+    return;
+  }
+  memoryBodyEl.innerHTML =
+    `<div class="mem-meta">L2 场景 ${scenes.length} 篇 · 点卡片看正文与来源 L1</div>` +
+    `<div class="mem-list">` +
+    scenes
+      .map(
+        (scene) =>
+          `<div class="mem-card click" data-mem-scene="${memoryEsc(scene.id)}">` +
+          `<div class="mem-row"><span class="mem-title">${esc(scene.title)}</span>` +
+          `<span class="mem-badge">r${esc(scene.revision ?? 1)}</span>` +
+          `${scene.retiredAt ? '<span class="mem-badge warn">已退役</span>' : ""}` +
+          `<span class="mem-meta">${esc(scene.role)} / ${esc(scene.client)} · 来源 L1 ${scene.sourceL1Count} 条</span></div>` +
+          `<div class="mem-summary">${esc(scene.summary || "（无摘要）")}</div>` +
+          ((scene.keywords || []).length
+            ? `<div class="mem-chips">${scene.keywords.map((k) => memoryChip(k)).join("")}</div>`
+            : (scene.tags || []).length
+              ? `<div class="mem-chips">${scene.tags.map((k) => memoryChip(k)).join("")}</div>`
+              : "") +
+          `</div>`,
+      )
+      .join("") +
+    `</div>`;
+}
+
+function memoryKeywordCloud() {
+  const counts = new Map();
+  for (const item of memoryL1Items) {
+    for (const kw of item.keywords || []) {
+      const key = String(kw || "").trim();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+  }
+  for (const item of memoryL1Items) {
+    if (item.kind === "keyword" && item.text) counts.set(item.text, (counts.get(item.text) || 0) + 2);
+  }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 28);
+  if (!top.length) return "";
+  return `<div class="mem-kw-cloud">${top
+    .map(([kw]) => `<span class="mem-chip${memoryL1Query === kw ? " on" : ""}" data-mem-kw="${memoryEsc(kw)}">${esc(kw)}</span>`)
+    .join("")}</div>`;
+}
+
+function renderMemoryL1() {
+  if (!memoryStateData) return renderMemoryLoading();
+  const counts = memoryL1Counts || memoryStateData.l1 || {};
+  const items = memoryL1Items || [];
+  const kindOptions = [
+    ["", "全部类型"],
+    ["keyword", "关键词"],
+    ["conclusion", "结论"],
+  ]
+    .map(([value, label]) => `<option value="${value}"${memoryL1Kind === value ? " selected" : ""}>${label}</option>`)
+    .join("");
+  const statusOptions = [
+    ["all", "全部状态"],
+    ["active", "正式现行"],
+    ["candidate", "候选"],
+    ["invalid", "已失效"],
+    ["absorbed", "已吸收"],
+  ]
+    .map(([value, label]) => `<option value="${value}"${memoryL1Status === value ? " selected" : ""}>${label}</option>`)
+    .join("");
+  const list = items
+    .map((item) => {
+      const chips = (item.keywords || []).map((k) => memoryChip(k)).join("");
+      const tags = (item.tags || []).length
+        ? `<div class="mem-meta">标签：${item.tags.map((t) => esc(t)).join(" · ")}</div>`
+        : "";
+      return (
+        `<div class="mem-card">` +
+        `<div class="mem-row">${memoryKindBadge(item)}<span class="mem-title">${esc(item.text)}</span>` +
+        `${memoryStatusBadges(item)}<span class="mem-meta">${esc(item.role || "team")}${item.client ? " / " + esc(item.client) : ""}</span>` +
+        `<span style="flex:1"></span><button class="btn ghost" type="button" data-mem-trace="${memoryEsc(item.id)}">回溯 L0</button></div>` +
+        (item.note ? `<div class="mem-meta">${esc(item.note)}</div>` : "") +
+        (chips ? `<div class="mem-chips">${chips}</div>` : "") +
+        tags +
+        (memoryTraceId === item.id ? memoryTraceBox(item.id) : "") +
+        `</div>`
+      );
+    })
+    .join("");
+  memoryBodyEl.innerHTML =
+    `<div class="mem-meta">L1 现行 ${counts.active ?? 0} 条（关键词 ${counts.keywords ?? 0} / 结论 ${counts.conclusions ?? 0}）· 候选 ${counts.candidates ?? 0} 条 · 失效 ${counts.invalid ?? 0} 条</div>` +
+    ((counts.keywords ?? 0) === 0 && (counts.active ?? 0) > 0
+      ? '<div class="mem-hint">旧数据没有 keywords 字段（关键词数显示为 0）；新的压缩蒸馏会产出独立关键词条目。</div>'
+      : "") +
+    `<div class="mem-toolbar">` +
+    `<input id="memL1Query" class="mem-input" value="${memoryEsc(memoryL1Query)}" placeholder="按关键词/结论/客户搜索…" />` +
+    `<select id="memL1Kind" class="mem-select">${kindOptions}</select>` +
+    `<select id="memL1Status" class="mem-select">${statusOptions}</select>` +
+    `<button id="memL1Search" class="btn ghost" type="button">搜索</button>` +
+    `</div>` +
+    memoryKeywordCloud() +
+    `<div class="mem-list">${list || '<div class="mem-hint">没有匹配的 L1；换个关键词或状态试试。</div>'}</div>`;
+}
+
+function renderMemoryCraft() {
+  if (memoryCraftEntry) {
+    const entry = memoryCraftEntry;
+    const kinds = ["command", "howto", "path", "env", "skill", "note"]
+      .map((kind) => `<option value="${kind}"${(entry.kind || "note") === kind ? " selected" : ""}>${kind}</option>`)
+      .join("");
+    memoryBodyEl.innerHTML =
+      `<div class="mem-actions" style="margin-top:0"><button class="btn ghost" type="button" data-mem-craft-back="1">← 返回沉淀列表</button></div>` +
+      `<div class="mem-meta" style="margin:8px 0 6px">${entry.id ? `编辑 ${esc(entry.id)}` : "新建沉淀"}</div>` +
+      `<div class="mem-toolbar"><input id="memCraftTitle" class="mem-input" value="${memoryEsc(entry.title || "")}" placeholder="标题（一句话）" />` +
+      `<select id="memCraftKind" class="mem-select">${kinds}</select></div>` +
+      `<div class="mem-toolbar"><input id="memCraftKeywords" class="mem-input" value="${memoryEsc((entry.keywords || []).join(", "))}" placeholder="关键词（逗号分隔）" /></div>` +
+      `<textarea id="memCraftBody" class="mem-textarea" spellcheck="false" placeholder="命令 / 步骤 / 路径 / 注意事项…">${esc(entry.body || "")}</textarea>` +
+      `<div class="mem-actions"><button id="memCraftSave" class="btn ghost" type="button">保存</button><span id="memCraftMsg" class="mem-hint"></span></div>`;
+    return;
+  }
+  const items = memoryCraftItems || [];
+  memoryBodyEl.innerHTML =
+    `<div class="mem-meta">技能沉淀：命令 / 做事方式 / 常用路径 / 环境事实 / 现有技能索引。只在需要时读取，不占每轮上下文。</div>` +
+    `<div class="mem-toolbar"><input id="memCraftQuery" class="mem-input" value="${memoryEsc(memoryCraftQuery)}" placeholder="搜索沉淀…" />` +
+    `<button id="memCraftSearch" class="btn ghost" type="button">搜索</button>` +
+    `<button id="memCraftNew" class="btn ghost" type="button">+ 新建</button></div>` +
+    `<div class="mem-list">` +
+    (items.length
+      ? items
+          .map(
+            (item) =>
+              `<div class="mem-card click" data-mem-craft="${memoryEsc(item.id)}">` +
+              `<div class="mem-row"><span class="mem-badge">${esc(item.kind)}</span><span class="mem-title">${esc(item.title)}</span>` +
+              `<span class="mem-meta">更新 ${esc(item.updatedAt || "")}</span></div>` +
+              (item.keywords && item.keywords.length
+                ? `<div class="mem-chips">${item.keywords.map((k) => `<span class="mem-chip static">${esc(k)}</span>`).join("")}</div>`
+                : "") +
+              `<div class="mem-summary">${esc(item.preview || "")}</div></div>`,
+          )
+          .join("")
+      : '<div class="mem-hint">还没有沉淀条目。可以让甲维斯用 craft_write 记，或点「新建」。</div>') +
+    `</div>`;
+}
+
+function renderMemoryStaff() {
+  if (!memoryStateData) return renderMemoryLoading();
+  const employees = memoryStateData.employees || [];
+  if (!employees.length) {
+    memoryBodyEl.innerHTML = '<div class="memory-empty">还没有员工。甲维斯可以用 staff_hire 雇佣；员工记忆会按员工 id 分层。</div>';
+    return;
+  }
+  const sessionOptions = (current) => {
+    const options = [`<option value="active"${!current ? " selected" : ""}>跟随当前会话（新会话自动跟过去）</option>`];
+    const seen = new Set();
+    for (const session of memorySessions) {
+      if (!session || !session.id) continue;
+      seen.add(session.id);
+      options.push(
+        `<option value="${memoryEsc(session.id)}"${current === session.id ? " selected" : ""}>${esc(session.title || session.id)}（${esc(session.id)}）</option>`,
+      );
+    }
+    if (current && !seen.has(current)) {
+      options.push(`<option value="${memoryEsc(current)}" selected>${esc(current)}（不在当前会话列表）</option>`);
+    }
+    return options.join("");
+  };
+  memoryBodyEl.innerHTML =
+    `<div class="mem-meta">员工记忆按员工 id 分层（L3/L2/L1 与主 agent 分开，不混合）。汇报对象可在这里改。</div>` +
+    employees
+      .map((employee) => {
+        const mem = employee.memory || {};
+        return (
+          `<div class="mem-staff-card">` +
+          `<div class="mem-row"><span class="mem-title">${esc(employee.name)}</span>` +
+          `<span class="mem-badge">${esc(employee.roleLabel || employee.role || "员工")}</span>` +
+          `<span class="mem-badge ${employee.status === "working" ? "ok" : ""}">${esc(employee.status || "idle")}</span>` +
+          `<span class="mem-meta">${esc(employee.currentTask || "空闲")}</span></div>` +
+          `<div class="mem-staff-mem">L3 ${mem.l3Chars ?? 0} 字 · L2 ${mem.scenes ?? 0} 篇 · L1 ${mem.activeFacts ?? mem.facts ?? 0} 条（关键词 ${mem.keywords ?? 0} / 结论 ${mem.conclusions ?? 0}）· 候选 ${mem.candidates ?? 0} 条</div>` +
+          `<div class="mem-row"><span class="mem-meta">汇报对象</span>` +
+          `<select class="mem-select" data-mem-report="${memoryEsc(employee.name)}">${sessionOptions(employee.reportTo)}</select>` +
+          `<button class="btn ghost" type="button" data-mem-view-employee="${memoryEsc(employee.id)}">查看记忆</button></div>` +
+          (mem.l3Text ? `<pre class="mem-pre" style="max-height:160px">${esc(mem.l3Text)}</pre>` : '<div class="mem-hint">尚未建立岗位 L3（用户/leader 可在「L3 身份」里编辑）</div>') +
+          `</div>`
+        );
+      })
+      .join("");
+}
+
+function renderMemory() {
+  if (!memoryPanelEl) return;
+  if (memoryScopeLabelEl) memoryScopeLabelEl.textContent = memoryStateData?.scopeLabel || "甲维斯";
+  for (const button of document.querySelectorAll("#memoryTabs .memory-tab")) {
+    button.classList.toggle("on", button.dataset.tab === memoryTab);
+  }
+  if (memoryTab === "l3") return renderMemoryL3();
+  if (memoryTab === "l2") return renderMemoryL2();
+  if (memoryTab === "l1") return renderMemoryL1();
+  if (memoryTab === "craft") return renderMemoryCraft();
+  return renderMemoryStaff();
+}
+
+function renderMemoryScopeOptions() {
+  if (!memoryScopeEl) return;
+  const data = memoryStateData;
+  if (!data) return;
+  const employees = new Map((data.employees || []).map((employee) => [employee.id, employee.name]));
+  const roles = Array.isArray(data.roles) ? data.roles.slice() : ["team"];
+  if (!roles.includes("team")) roles.unshift("team");
+  if (!roles.includes(memoryScope)) memoryScope = "team";
+  memoryScopeEl.innerHTML = roles
+    .map((role) => {
+      const label =
+        role === "team"
+          ? "甲维斯（团队）"
+          : employees.has(role)
+            ? `员工 · ${employees.get(role)}`
+            : role;
+      return `<option value="${memoryEsc(role)}"${role === memoryScope ? " selected" : ""}>${esc(label)}</option>`;
+    })
+    .join("");
+}
+
+async function loadMemoryState() {
+  try {
+    const data = await api(`/api/memory/state?scope=${encodeURIComponent(memoryScope)}`);
+    memoryStateData = data;
+    memoryScope = data.scope || memoryScope;
+    renderMemoryScopeOptions();
+    if (memoryTab === "l1" && !memoryL1Loaded) void loadMemoryFacts();
+    if (memoryTab === "craft" && !memoryCraftLoaded) void loadMemoryCraft();
+    renderMemory();
+  } catch (err) {
+    renderMemoryError(err.message);
+  }
+}
+
+async function loadMemoryFacts() {
+  const input = $("memL1Query");
+  if (input) memoryL1Query = input.value || "";
+  try {
+    const params = new URLSearchParams({ scope: memoryScope, status: memoryL1Status, limit: "80" });
+    if (memoryL1Query) params.set("q", memoryL1Query);
+    if (memoryL1Kind) params.set("kind", memoryL1Kind);
+    const data = await api(`/api/memory/l1?${params.toString()}`);
+    memoryL1Items = data.items || [];
+    memoryL1Counts = data.counts || null;
+    memoryL1Loaded = true;
+    if (memoryTab === "l1") renderMemory();
+  } catch (err) {
+    if (memoryTab === "l1") renderMemoryError(err.message);
+  }
+}
+
+async function loadMemoryCraft() {
+  const input = $("memCraftQuery");
+  if (input) memoryCraftQuery = input.value || "";
+  try {
+    const params = new URLSearchParams({ limit: "100" });
+    if (memoryCraftQuery) params.set("q", memoryCraftQuery);
+    const data = await api(`/api/memory/craft?${params.toString()}`);
+    memoryCraftItems = data.items || [];
+    memoryCraftLoaded = true;
+    if (memoryTab === "craft") renderMemory();
+  } catch (err) {
+    if (memoryTab === "craft") renderMemoryError(err.message);
+  }
+}
+
+async function loadMemorySessions() {
+  try {
+    const data = await api("/api/sessions");
+    memorySessions = Array.isArray(data.sessions) ? data.sessions : [];
+    if (memoryTab === "staff") renderMemory();
+  } catch {
+    /* 会话列表失败不影响员工记忆展示 */
+  }
+}
+
+async function openMemoryScene(id) {
+  memorySceneId = id;
+  memoryTraceId = null;
+  memoryTraceData = null;
+  memorySceneData = null;
+  renderMemoryLoading();
+  try {
+    memorySceneData = await api(`/api/memory/l2?id=${encodeURIComponent(id)}`);
+  } catch (err) {
+    memorySceneData = null;
+    memorySceneId = null;
+    renderMemoryError(err.message);
+    return;
+  }
+  if (memoryTab === "l2") renderMemory();
+}
+
+async function toggleMemoryTrace(id) {
+  if (memoryTraceId === id) {
+    memoryTraceId = null;
+    memoryTraceData = null;
+    renderMemory();
+    return;
+  }
+  try {
+    memoryTraceData = await api(`/api/memory/trace?id=${encodeURIComponent(id)}`);
+    memoryTraceId = id;
+  } catch (err) {
+    memoryTraceData = null;
+    memoryTraceId = null;
+    toast(`溯源失败：${err.message}`, "error");
+  }
+  renderMemory();
+}
+
+function selectMemoryTab(tab) {
+  memoryTab = tab;
+  if (tab === "l1" && !memoryL1Loaded) void loadMemoryFacts();
+  if (tab === "craft" && !memoryCraftLoaded) void loadMemoryCraft();
+  if (tab === "staff") void loadMemorySessions();
+  renderMemory();
+}
+
+function openMemoryPanel() {
+  if (!memoryPanelEl) return;
+  closeDrawers();
+  memoryOpen = true;
+  memoryPanelEl.classList.add("open");
+  memoryPanelEl.setAttribute("aria-hidden", "false");
+  const backdrop = $("drawerBackdrop");
+  if (backdrop) {
+    backdrop.classList.remove("hidden");
+    requestAnimationFrame(() => backdrop.classList.add("show"));
+  }
+  void loadMemoryState();
+  void loadMemorySessions();
+}
+
+function closeMemoryPanel() {
+  if (!memoryPanelEl) return;
+  memoryOpen = false;
+  memoryPanelEl.classList.remove("open");
+  memoryPanelEl.setAttribute("aria-hidden", "true");
+  const backdrop = $("drawerBackdrop");
+  const stillOpen = $("sessionbar")?.classList.contains("open") || $("sidePanel")?.classList.contains("open");
+  if (backdrop && !stillOpen) {
+    backdrop.classList.remove("show");
+    backdrop.classList.add("hidden");
+  }
+}
+
+function refreshMemoryPanel() {
+  if (!memoryOpen) return;
+  void loadMemoryState();
+  if (memoryTab === "l1") void loadMemoryFacts();
+  if (memoryTab === "craft") void loadMemoryCraft();
+  if (memoryTab === "staff") void loadMemorySessions();
+}
+
+async function saveMemoryL3() {
+  const textarea = $("memL3Text");
+  const msg = $("memL3Msg");
+  if (!textarea) return;
+  const content = textarea.value;
+  if (msg) msg.textContent = "保存中…";
+  try {
+    await postJson("/api/memory/l3", {
+      scope: memoryScope,
+      content,
+      reason: "web 记忆看板手动编辑",
+    });
+    if (msg) msg.textContent = "已保存；原版本已写入 L3-history。";
+    toast("L3 已保存");
+    await loadMemoryState();
+  } catch (err) {
+    if (msg) msg.textContent = `保存失败：${err.message}`;
+    toast(`L3 保存失败：${err.message}`, "error");
+  }
+}
+
+async function saveMemoryCraft() {
+  const title = $("memCraftTitle")?.value || "";
+  const kind = $("memCraftKind")?.value || "note";
+  const keywords = ($("memCraftKeywords")?.value || "")
+    .split(/[,，]/)
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const body = $("memCraftBody")?.value || "";
+  const msg = $("memCraftMsg");
+  if (msg) msg.textContent = "保存中…";
+  try {
+    const payload = { title, kind, keywords, body };
+    if (memoryCraftEntry && memoryCraftEntry.id) payload.id = memoryCraftEntry.id;
+    await postJson("/api/memory/craft", payload);
+    toast("沉淀已保存");
+    memoryCraftEntry = null;
+    await loadMemoryCraft();
+    renderMemory();
+  } catch (err) {
+    if (msg) msg.textContent = `保存失败：${err.message}`;
+    toast(`沉淀保存失败：${err.message}`, "error");
+  }
+}
+
+function wireMemoryPanel() {
+  $("memoryBtn")?.addEventListener("click", openMemoryPanel);
+  $("memoryClose")?.addEventListener("click", closeMemoryPanel);
+  $("memoryRefresh")?.addEventListener("click", () => refreshMemoryPanel());
+  memoryScopeEl?.addEventListener("change", () => {
+    memoryScope = memoryScopeEl.value || "team";
+    memorySceneId = null;
+    memorySceneData = null;
+    memoryTraceId = null;
+    memoryTraceData = null;
+    memoryL1Loaded = false;
+    void loadMemoryState();
+  });
+  for (const button of document.querySelectorAll("#memoryTabs .memory-tab")) {
+    button.addEventListener("click", () => selectMemoryTab(button.dataset.tab || "l3"));
+  }
+  memoryBodyEl?.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.id === "memL3Save") return void saveMemoryL3();
+    if (target.id === "memCraftSave") return void saveMemoryCraft();
+    if (target.id === "memL1Search") {
+      memoryL1Query = $("memL1Query")?.value || "";
+      return void loadMemoryFacts();
+    }
+    if (target.id === "memCraftSearch") {
+      memoryCraftQuery = $("memCraftQuery")?.value || "";
+      return void loadMemoryCraft();
+    }
+    if (target.id === "memCraftNew") {
+      memoryCraftEntry = { kind: "note", title: "", keywords: [], body: "" };
+      return renderMemory();
+    }
+    const scene = target.closest("[data-mem-scene]");
+    if (scene) return void openMemoryScene(scene.dataset.memScene);
+    if (target.closest("[data-mem-back-l2]")) {
+      memorySceneId = null;
+      memorySceneData = null;
+      memoryTraceId = null;
+      memoryTraceData = null;
+      return renderMemory();
+    }
+    const trace = target.closest("[data-mem-trace]");
+    if (trace) return void toggleMemoryTrace(trace.dataset.memTrace);
+    const kw = target.closest("[data-mem-kw]");
+    if (kw) {
+      memoryL1Query = kw.dataset.memKw || "";
+      memoryL1Kind = "";
+      memoryL1Status = "all";
+      memoryTab = "l1";
+      memoryL1Loaded = false;
+      void loadMemoryFacts();
+      return renderMemory();
+    }
+    const craft = target.closest("[data-mem-craft]");
+    if (craft) {
+      const entry = memoryCraftItems.find((item) => item.id === craft.dataset.memCraft);
+      if (entry) {
+        void api(`/api/memory/craft?id=${encodeURIComponent(entry.id)}`)
+          .then((data) => {
+            if (data.entry) {
+              memoryCraftEntry = data.entry;
+              renderMemory();
+            }
+          })
+          .catch((err) => toast(`读取沉淀失败：${err.message}`, "error"));
+      }
+      return;
+    }
+    if (target.closest("[data-mem-craft-back]")) {
+      memoryCraftEntry = null;
+      return renderMemory();
+    }
+    const employee = target.closest("[data-mem-view-employee]");
+    if (employee) {
+      memoryScope = employee.dataset.memViewEmployee || "team";
+      memorySceneId = null;
+      memorySceneData = null;
+      memoryTraceId = null;
+      memoryTraceData = null;
+      memoryL1Loaded = false;
+      memoryTab = "l3";
+      void loadMemoryState();
+      return;
+    }
+  });
+  memoryBodyEl?.addEventListener("change", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLSelectElement)) return;
+    if (target.id === "memL1Kind") {
+      memoryL1Kind = target.value;
+      return void loadMemoryFacts();
+    }
+    if (target.id === "memL1Status") {
+      memoryL1Status = target.value || "all";
+      return void loadMemoryFacts();
+    }
+    if (target.dataset.memReport) {
+      const name = target.dataset.memReport;
+      const value = target.value || "active";
+      void postJson("/api/staff/report-target", { name, target: value })
+        .then(() => {
+          toast(value === "active" ? "已改为跟随当前会话" : `已改为汇报到 ${value}`);
+          return loadMemoryState();
+        })
+        .catch((err) => toast(`改绑失败：${err.message}`, "error"));
+    }
+  });
+  memoryBodyEl?.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.id === "memL1Query") {
+      event.preventDefault();
+      memoryL1Query = target.value || "";
+      void loadMemoryFacts();
+    }
+    if (target instanceof HTMLInputElement && target.id === "memCraftQuery") {
+      event.preventDefault();
+      memoryCraftQuery = target.value || "";
+      void loadMemoryCraft();
+    }
+  });
+}
+
 // ─────────────────────── SSE ───────────────────────
 
 let eventSource = null;
@@ -3065,6 +3749,7 @@ function wireSidebarCleanup() {
 async function boot() {
   wireUI();
   wireSidebarCleanup();
+  wireMemoryPanel();
   wireHumanPresence();
   setSessionLabels({});
   showWelcome(true);
@@ -3098,6 +3783,7 @@ async function boot() {
   setInterval(() => {
     void loadTasks();
     void loadTriggers();
+    if (memoryOpen) void refreshMemoryPanel();
   }, 15_000);
 }
 

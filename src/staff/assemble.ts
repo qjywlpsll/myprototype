@@ -36,6 +36,7 @@ import { resolvePreset } from "../subagent/presets.ts";
 import { createAnchorTool, createRetractAnchorTool } from "../tools/anchor.ts";
 import { ToolExecutor } from "../tools/executor.ts";
 import { createMemoryTools } from "../tools/memory.ts";
+import { createCraftTools } from "../tools/craft.ts";
 import { createSkillTool } from "../tools/skill.ts";
 import { createTodoTool } from "../tools/todo.ts";
 import { createWebFetchTool, createWebSearchTool } from "../tools/web.ts";
@@ -172,6 +173,9 @@ export function createEmployeeAgent(
     for (const tool of createMemoryTools({ dir: memoryDir, role: employee.id })) {
       registry.add(tool);
     }
+  }
+  if (cfg.craft) {
+    for (const tool of createCraftTools({ dir: memoryDir })) registry.add(tool);
   }
   if (cfg.webSearch || cfg.webFetch) {
     const web = {

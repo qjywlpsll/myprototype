@@ -151,6 +151,17 @@ export interface Config {
   /** 新 L2 场景至少需要多少条未吸收 L1 事实（默认 3，最小 2）；已有场景阈值为 max(2, 该值-1)。 */
   memoryL2MinFacts: number;
   /**
+   * 技能沉淀库（craft_*：命令/做事方式/路径/环境事实/现有技能索引）。
+   * 默认 true；内容不常驻上下文，只在需要时搜索/读取。
+   */
+  craft: boolean;
+  /**
+   * 主 agent 的调度者定位（默认 true）：系统提示词要求开发/测试/写文件/跑命令
+   * 一律派给员工或子代理，主 agent 只做拆解、验收、记忆与沉淀。
+   * 只改提示词，不删工具（用户 2026-12-09 明确）。
+   */
+  leadCoordinator: boolean;
+  /**
    * 沙箱模式：**默认 workspace-write**（工作区内可写）。
    *
    * 默认值从 `read-only` 改为 `workspace-write`：用户的诉求是"主会话和员工默认能干活"，
@@ -330,6 +341,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     memoryDistillOnCompact: true,
     memoryAutoL2: true,
     memoryL2MinFacts: 3,
+    craft: true,
+    leadCoordinator: true,
     sandboxMode: "workspace-write",
     additionalWritableRoots: [],
     sandboxShell: false,
@@ -441,6 +454,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       ? { memoryAutoL2: !/^(0|false|off|no)$/i.test(env.HARNESS_MEMORY_AUTO_L2.trim()) }
       : {}),
     ...(env.HARNESS_MEMORY_L2_MIN_FACTS ? { memoryL2MinFacts: Number(env.HARNESS_MEMORY_L2_MIN_FACTS) } : {}),
+    ...(env.HARNESS_CRAFT !== undefined
+      ? { craft: !/^(0|false|off|no)$/i.test(env.HARNESS_CRAFT.trim()) }
+      : {}),
+    ...(env.HARNESS_LEAD_COORDINATOR !== undefined
+      ? { leadCoordinator: !/^(0|false|off|no)$/i.test(env.HARNESS_LEAD_COORDINATOR.trim()) }
+      : {}),
     ...(env.HARNESS_GOAL !== undefined
       ? { goal: !/^(0|false|off|no)$/i.test(env.HARNESS_GOAL.trim()) }
       : {}),

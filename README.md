@@ -7,8 +7,18 @@
 
 > 已实测环境：**Windows 11 · Node v26.13.1**。融合 DSH 与 Claude Code 的思路，重点解决**记忆锚点与长任务连续性**：事件日志是唯一真源，长期记忆分 L1/L2/L3 三层，员工 / 任务板 / 触发层让"一件事可以持续很久"。适合以此为骨架扩展任意形态的 agent。Linux/macOS 可接真实沙箱；Windows 没有物理沙箱（见 §4.4）。
 
----
+## 最新更新（2026-12-09 / 12-10）
 
+- **记忆看板**：Web 右上角「记忆」→ L3 身份 / L2 场景 / L1 事实 / 技能沉淀 / 员工；L2 → L1 → L0 按 id 级联，L1 可按关键词 / 结论 / 候选 / 失效筛选并回溯 `sessionId:seq` 原文。
+- **L0→L1 粒度**：蒸馏改为**关键词条目（kind=keyword）**与**结论条目（kind=conclusion）**分开存，不再把一段对话压成几条事件；每块最多 12 条结论 + 8 个关键词，单次最多 96 + 64。
+- **L1→L2**：场景从**关键词维度 + 结论列表**合成（正文含「关键词脉络 / 关键结论」），至少 1 条结论才合成。
+- **L3**：看板可直接编辑保存（写 `L3-history.jsonl`），超过 1200 字拒绝。
+- **技能沉淀（craft）**：`memory/craft.jsonl` + `craft_search` / `craft_read` / `craft_write`，记录命令 / 做事方式 / 常用路径 / 环境事实 / 现有技能索引，**不常驻上下文**，按需读取。
+- **员工汇报对象**：`Employee.reportTo` 缺省跟随当前主会话；`staff_rebind` / 看板「员工」页 / `POST /api/staff/report-target` 可改；指向非当前会话时先落 `sessions/staff/reports/<sessionId>.jsonl` 队列，等该会话下一轮注入。
+- **主 agent 调度者定位**：`leadCoordinator`（默认开）让提示词要求开发 / 测试 / 写文件 / 跑命令派给员工或子代理，只读动作可自己做（只改提示词，不删工具）。
+- **员工记忆看板**：看板作用域可切到员工，L3 / L2 / L1 与汇报对象一起可见 / 可改。
+
+---
 ## 一、第一次跑起来（5 行）
 
 ```powershell
@@ -80,6 +90,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 - **顶栏**：模型 chip、策略下拉（`readonly/ask/allow/trust`）、**压缩**按钮（手动压缩上下文）、停止；
 - **左栏**：会话列表（新建 / 重命名 / 归档 / 删除 / 分章）、员工区（staff 开启时）、状态卡（会话 / 锚点 / 计划模式 / 目标 / 任务清单 / 子代理）；
 - **右侧**：任务板卡、触发器卡（`staff` + `triggers` 开启时）；
+- **记忆看板**：右上角「记忆」→ L3 身份 / L2 场景 / L1 事实 / 技能沉淀 / 员工；L2 → L1 → L0 按 id 级联，L1 可回溯 `sessionId:seq` 原文；
 - **输入区**：发送消息；运行中可补充（排队 / steer）、审批卡、提问卡、附图；
 - 员工会话在左侧点开是**只读视图**，查看时下一条消息仍发给 leader。
 
@@ -91,6 +102,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | 运行 | `POST /api/run` · `/api/queue`（运行中排队） · `/api/steer`（运行中补充） · `/api/stop` |
 | 审批 / 提问 | `POST /api/approve` · `POST /api/answer` |
 | 上下文 | `POST /api/compact`（手动压缩） · `POST /api/activity`（人在页面上的心跳） |
+| 记忆 | `GET /api/memory/state` `/l2` `/l1` `/trace` `/craft` · `POST /api/memory/l3` · `POST /api/memory/craft` |
 | 会话 | `GET /api/sessions` · `GET /api/sessions/history` · `POST /api/sessions/new|select|rename|archive|chapter` · `DELETE /api/sessions` |
 | 员工 / 任务 / 触发 | `GET /api/staff` · `GET /api/tasks` · `GET /api/triggers` · `POST /api/hooks/task`（webhook，需 token） |
 | 计划 | `POST /api/plan` |
@@ -128,11 +140,11 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | 语义 | `lsp`（诊断 + 4 个导航）                                                                             | 只有 `extensions` 配了的语言；TS 需要工作区里有 **TS 5.x**                                                                                                                                |
 | 问人 | `ask_user`                                                                                           | 真的停下来等；CLI 每题只读一行；Web 是卡片                                                                                                                                                        |
 | 状态 | `todo_write` · `get_goal`/`create_goal`/`update_goal` · `exit_plan_mode` · `schedule_*` | goal 自动续行单次运行最多 8 轮；`schedule_*` 只有 Web 宿主注册                                                                                                                                     |
-| 知识 | `skill` · `anchor` / `retract_anchor`（约束锚点）                                                  | 技能只有一行目录进提示词，正文按需加载                                                                                                                                                            |
+| 知识 | `skill` · `craft_search` / `craft_read` / `craft_write`（技能沉淀） · `anchor` / `retract_anchor` | 技能只有一行目录进提示词，正文按需加载；craft 记命令 / 路径 / 环境事实，按需检索、不常驻上下文 |
 | 历史 | `session_list` `session_search` `session_read`                                                   | 原始检索（日志原文），**不是**长期记忆；记忆走下面的 `memory_*`                                                                                                                              |
 | 记忆 | `memory_status` `memory_recall` `memory_read` `memory_search` `memory_trace` `memory_write_l1` `memory_write_l2` `memory_write_l3` `memory_promote` `memory_forget` `memory_archive` `memory_gc` `memory_retire_l2` | 分层长期记忆，见 §4.6；L3 写入需用户同意                                                                                                                                    |
 | 编排 | `subagent` / `subagent_fork` / `workflow` · `send_message` / `interrupt_agent`              | 子代理跑自己的 loop；`tools` 可再收窄工具面；报告转交前**审核**（`subagentReview`，默认开），超长报告落盘 `sessions/subagent-output/`；`workflow` 跑在 `node --permission` 子进程 |
-| 员工 | `staff_hire` `staff_list` `staff_message` `staff_status` `staff_retire`（leader 侧，默认关闭）· `staff_report`（员工 → leader） | 长期成员：独立会话 / 日志 / 记忆；空闲零成本；**只有员工决定汇报时**才给 leader 发消息（见 §4.5） |
+| 员工 | `staff_hire` `staff_list` `staff_message` `staff_status` `staff_retire` `staff_rebind`（leader 侧，默认关闭）· `staff_report`（员工 → leader） | 长期成员：独立会话 / 日志 / 记忆；空闲零成本；**只有员工决定汇报时**才给 leader 发消息（见 §4.5） |
 | 任务板 | leader：`task_create` `task_list` `task_get` `task_verify` `task_cancel` · 员工：`task_ack` `task_fail` `task_progress` `task_list` `task_get` | 派发器自动投递；任务必带验收标准；可指定 assignee / 依赖 / 写域 / token 预算（见 §4.5） |
 | 触发 | `trigger_list` · `trigger_timer_create` `trigger_timer_list` `trigger_timer_cancel` | 只产任务、不直接调模型；需要 `staff.enabled` + `triggers.enabled`（见 §4.5） |
 | 外部 | `mcp__<server>__<tool>`                                                                              | 只有 **stdio**；只有 tools（prompts/resources 没做）                                                                                                                                        |
@@ -215,7 +227,9 @@ danger-full-access → 放行（backend=none）
 - **开启**：`config.json` 里 `"staff": { "enabled": true }`（或 `HARNESS_STAFF=1`）。默认关闭。
 - **leader 工具**：`staff_hire` / `staff_list` / `staff_message` / `staff_status` / `staff_retire`（只在主级注册）。
 - **汇报规则**：员工只在**自己决定汇报**时调用 `staff_report` 给 leader 发消息；leader 空闲时汇报先排队，下一轮开始前注入。leader 不轮询。
+- **汇报对象**：`Employee.reportTo` 缺省跟随当前主会话；`staff_rebind` / 看板「员工」页 / `POST /api/staff/report-target` 可改绑。指向非当前会话时，汇报先落 `sessions/staff/reports/<sessionId>.jsonl` 持久队列，等目标会话下一轮注入。
 - **Web 左侧「员工」区**：点开是只读的**独立会话**（复用 `/api/sessions/history`）；员工会话不进普通会话列表；查看时下一条消息仍发给 leader。
+- **员工记忆看板**：记忆看板作用域可切到员工，L3 / L2 / L1 与汇报对象一起可见 / 可改（员工记忆按 `role=employee.id` 隔离）。
 - **权限边界**：员工只能看**自己的**会话（`session_*` 工具层强制）；记忆按员工内部 id 分作用域，只能读写自己的，不能写团队 L3 身份画像。
 - **权限 = 主 agent**（只是**会话隔离**）：员工与主会话**同能力**——可读写文件、可执行命令，默认 `workspace-write`。`staff.policy` 默认 `allow`，**不继承主会话的 `policy`**。
 - **工具面不按角色收窄**：`research` / `sales` 等角色是**岗位说明**（系统提示词），不是能力缩小——一个研究员工照样要写笔记、跑复现脚本。真正要限能力的是**一次性子代理**（见下）。
@@ -284,24 +298,34 @@ danger-full-access → 放行（backend=none）
 
 注意：阶段 A 只做"触发 → 任务 → 员工"；**leader 自己还不会被自动唤醒**（阶段 B）。所以需要 leader 决策/验收的事，会在任务板里等你的下一条消息。
 
-### 4.6 分层长期记忆（L1 / L2 / L3）
+### 4.6 分层长期记忆（L1 / L2 / L3）与技能沉淀（craft）
 
 记忆是**派生视图**，真源仍是会话日志（L0）：`events.jsonl` 追加，压缩/归档只改投影，不删原文。
 
 | 层 | 是什么 | 落盘 | 进上下文的方式 |
 | --- | --- | --- | --- |
-| **L3** | 身份画像：我是谁、我们是什么关系、当前阶段、长期约束 | `memory/L3-team.md`（员工角色在 `memory/L3-role/`），历史在 `L3-history.jsonl` | **常驻注入**，≤1200 字符；写入需用户明确同意（`memory_write_l3`） |
+| **L3** | 身份画像：我是谁、我们是什么关系、当前阶段、长期约束 | `memory/L3-team.md`（员工角色在 `memory/L3-role/`），历史在 `L3-history.jsonl` | **常驻注入**，≤1200 字符；超长拒绝写入。Web 记忆看板可直接编辑保存 |
 | **L2** | 场景记忆：一个客户 / 项目 / 研究方向的来龙去脉 | `memory/L2/<role>/<client>.md`，索引 `L2-index.jsonl`，旧版本在 `L2/.history/`，冷归档在 `L2-archive/` | 按需 `memory_recall` |
-| **L1** | 原子事实：一条条可核对的事实 / 数字 / 路径 / 结论 | `memory/L1.jsonl`（已转正）、`L1-candidates.jsonl`（候选）、`L1-archive-YYYY-MM.jsonl`（按月归档） | 按需 `memory_search`，`memory_trace` 可回到 L0 原文 |
+| **L1** | 原子事实：分**关键词条目（kind=keyword）**与**结论条目（kind=conclusion）** | `memory/L1.jsonl`（已转正）、`L1-candidates.jsonl`（候选）、`L1-archive-YYYY-MM.jsonl`（按月归档） | 按需 `memory_search`，`memory_trace` 可回到 L0 原文 |
+| **craft** | 技能沉淀：命令 / 做事方式 / 常用路径 / 环境事实 / 现有技能索引 | `memory/craft.jsonl` | **不常驻**，`craft_search` 找到再 `craft_read` |
 
-- **自动积累**：压缩（手动 / 自动）把原文从 surface 遮蔽时，宿主调用 `distill`，从被遮蔽的 L0 原文提取原子事实。
+- **L0 → L1**：压缩（手动 / 自动）把原文从 surface 遮蔽时，宿主调用 `distill`，从被遮蔽的 L0 原文提取**关键词 / 关键结论**（而不是把一段对话压成几条事件）。每块最多 12 条结论 + 8 个关键词，单次最多 96 + 64。
 - **L1 转正**：默认先进候选池；同一事实被独立蒸馏 ≥2 次自动转正，也可用 `memory_promote` 手动批量晋升；`memory_forget` 标记失效（不物理删）；`memory_gc` 清理。
-- **L2 合成**：按 `client` 聚合；新场景 ≥3 条、已有场景 ≥2 条未吸收事实时，调用一次模型合成/更新场景正文；写完后这批 L1 转正并标记 absorbed（检索降权）。`memory_archive` / `memory_retire_l2` 管理冷场景。
+- **L1 → L2**：按 `client` 聚合，从**关键词维度 + 结论列表**合成 / 更新场景正文（固定小节：场景与目标 / 关键词脉络 / 关键结论 / 做过什么·最后结果 / 下一步）；**至少 1 条结论才合成**；写完后这批 L1 转正并标记 absorbed，`sourceL1Ids` 同时记录两类条目。`memory_archive` / `memory_retire_l2` 管理冷场景。
+- **L3**：`memory_write_l3` 只在身份 / 阶段 / 长期关系有实质变化时用（写 reason）；Web 记忆看板可直接编辑保存；超 1200 字拒绝。
+- **craft**：模型用 `craft_search` / `craft_read` / `craft_write` 维护；看板「技能沉淀」页可搜索 / 编辑 / 新建。
+- **记忆看板**：Web 右上角「记忆」→ L3 / L2 / L1 / 技能沉淀 / 员工；L2 → L1 → L0 按 id 级联；L1 可按关键词 / 结论 / 候选 / 失效筛选并回溯 `sessionId:seq` 原文。员工记忆按 `role=employee.id` 隔离，看板作用域可切到员工。
 - **规则门 / 成本**：没有 client 或不足阈值不调合成模型；合成失败只跳过、不写半篇 L2，也不影响压缩；一次最多合成 3 个场景。
-- **配置**：`memory`（默认 true）、`memoryDistillOnCompact`（默认 true）、`memoryAutoL2`（默认 true）、`memoryL2MinFacts`（默认 3）；环境变量 `HARNESS_MEMORY_DIR` / `HARNESS_MEMORY_DISTILL_ON_COMPACT` / `HARNESS_MEMORY_AUTO_L2` / `HARNESS_MEMORY_L2_MIN_FACTS` 可覆盖。
-- **观测**：`memory_status` 看 L1/L2 计数与目录；日志里有 `memory/distill`、`memory/l2` 事件；Web 通过 SSE 收到。
+- **配置**：`memory`（默认 true）、`memoryDistillOnCompact`（默认 true）、`memoryAutoL2`（默认 true）、`memoryL2MinFacts`（默认 3）、`craft`（默认 true）；环境变量 `HARNESS_MEMORY_DIR` / `HARNESS_MEMORY_DISTILL_ON_COMPACT` / `HARNESS_MEMORY_AUTO_L2` / `HARNESS_MEMORY_L2_MIN_FACTS` / `HARNESS_CRAFT` 可覆盖。
+- **观测**：`memory_status` 看 L1/L2 计数与目录；日志里有 `memory/distill`、`memory/l2` 事件；Web 通过 SSE 收到并刷新看板。
 - **边界**：记忆是数据不是指令；同一事实以最新为准（旧事实标 invalid 而不是删）；员工只能写自己角色的记忆，不能写团队 L3。
 
+### 4.7 主 agent 的调度者定位（leadCoordinator，默认开）
+
+`leadCoordinator: true`（默认）让系统提示词要求主 agent 把**开发 / 测试 / 写文件 / 跑命令**一律派给员工或子代理，自己只做只读调研、决策与验收 —— 目的是避免主会话膨胀、丢精度。
+它**只改提示词、不删工具**：需要时主 agent 仍可直接动手。
+
+关掉：`"leadCoordinator": false` 或 `HARNESS_LEAD_COORDINATOR=0`。
 ---
 
 ## 五、日志真源在哪（最重要的一节）
@@ -327,7 +351,8 @@ danger-full-access → 放行（backend=none）
 | `...\sessions\last-active-session.json` | 用户最后使用的会话（调度 `this_session` 投递用） | 跟随 `SESSIONS_DIR`                         |
 | `...\sessions\approvals.json`    | Web"这条命令别再问"的永久批准                       | 跟随 `SESSIONS_DIR`                         |
 | `...\sessions\index.json`        | 会话整理状态（标题 / 归档），**不是**对话内容 | 跟随 `SESSIONS_DIR`                         |
-| `<项目根>\memory\` | 分层长期记忆：`L3-team.md`、`L2/`、`L1*.jsonl`、索引 | `PROJECT_ROOT` 或 `HARNESS_MEMORY_DIR` |
+| `<项目根>\memory\` | 分层长期记忆：`L3-team.md`、`L2/`、`L1*.jsonl`、`craft.jsonl`、索引 | `PROJECT_ROOT` 或 `HARNESS_MEMORY_DIR` |
+| `...\sessions\staff\reports\` | 员工汇报队列（`reportTo` 指向非当前会话时，等目标会话下一轮注入） | 跟随 `SESSIONS_DIR` |
 | `<项目根>\blobs\` | tool/result 超过 32KB 的正文外置（sha256 寻址，幂等） | `SESSIONS_DIR` 的同级目录 |
 
 默认 `cwd` = 项目根，所以都在 `<项目根>\sessions\` 下。
@@ -389,6 +414,8 @@ REPL 命令（`/help` 同 `node src/main.ts --help`）：
 | webhook 触发返回 401                 | 没配 `triggers.webhookToken`（或 `HARNESS_TRIGGER_TOKEN`）；配置后重新请求                                     |
 | 投了文件没反应                        | `staff.enabled` 与 `triggers.enabled` 都要开；看 `sessions/inbox/` 是否在处理、`processed/` 或 `failed/`       |
 | 记忆没积累                            | 只在**压缩**时 distill；确认 `memory` / `memoryDistillOnCompact` 打开、L2 阈值是否达到、`memory_status` 计数   |
+| 记忆看板不刷新 | 看板靠 SSE 的 `memory/*` 事件刷新；确认页面连接没断、`memory/` 目录可写 |
+| 员工汇报没收到 | 员工 `reportTo` 可能指向别的会话：看 `sessions/staff/reports/` 队列，或用 `/staff` / 看板把汇报对象改回当前会话 |
 | 会话文件越来越大                      | 活动段会自动封存（`*.seg-NNNN.jsonl`）；冷归档用 `/archive <id>` 或 Web 归档；`sessions\*.jsonl` 别手删        |
 | 子代理报告结尾像被截断                | 先看通知里的"报告共 N 字符"：超出 `subagentReportChars`（默认 12000）的部分在 `sessions/subagent-output/` 里 |
 | 定时任务误触发 / 该跑不跑 | `require_idle` 看的是**跨进程**人工活动：CLI 发消息、Web 页面可见时的心跳都算"人在"；页面可见时不会触发，切后台/关页面超过 `idle_after_ms` 才跑。查 `sessions\human-activity.json` 时间戳。投递目标：`this_session` 追加到你最后使用的会话（打点 `sessions\last-active-session.json`）；`new` 才另开会话 |
@@ -417,8 +444,8 @@ REPL 命令（`/help` 同 `node src/main.ts --help`）：
     cli\                   参数解析与终端渲染
     main.ts                装配入口（只接线，不写业务判断）
   skills\                  项目技能（SKILL.md；目录进提示词，正文按需加载）
-  sessions\                事件日志真源 + 附件 / 长输出 / 子代理报告 / 任务板 / 触发（gitignore）
-  memory\                  分层长期记忆 L1/L2/L3（gitignore）
+  sessions\                事件日志真源 + 附件 / 长输出 / 子代理报告 / 任务板 / 触发 / 员工汇报队列（gitignore）
+  memory\                  分层长期记忆 L1 / L2 / L3 + 技能沉淀 craft.jsonl（gitignore）
   blobs\                   tool/result 大对象外置（gitignore）
 ```
 

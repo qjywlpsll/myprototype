@@ -85,6 +85,11 @@ export interface PromptContext {
     compaction?: boolean;
     /** 工具结果会被剪枝（`pruneThreshold > 0`） */
     pruneResults?: boolean;
+    /**
+     * 主 agent 是否按"调度者"定位（只调度、不自己做开发/测试）。
+     * 缺省 false；装配层按配置传入。只影响提示词，不删工具。
+     */
+    leadCoordinator?: boolean;
   };
 }
 
@@ -204,6 +209,8 @@ export class SystemPromptRegistry {
 export const SECTION_ORDERS = {
   HARNESS_IDENTITY: -1000,
   PRESET_GUIDANCE: -900,
+  /** 主 agent 的"调度者"定位（只调度、不自己开发/测试）：紧跟身份，早于员工/委派纪律 */
+  LEAD_COORDINATOR: -898,
   /** 员工纪律（仅主级）：员工 vs 子代理怎么选、怎么派活、怎么收汇报 */
   STAFF_POLICY: -895,
   /** 触发层纪律（仅主级）：定时器/外部事件只产任务，不是自检 */
@@ -258,6 +265,8 @@ export const SECTION_ORDERS = {
   BROWSER: 1580,
   TOOL_ASK_USER: 1600,
   TOOL_SKILL: 1700,
+  /** 技能沉淀（命令/做事方式/路径/环境事实）：需要时才查，不常驻正文 */
+  TOOL_CRAFT: 1720,
   TOOL_WEB_SEARCH: 1800,
   TOOL_WEB_FETCH: 1900,
   TOOL_WORKFLOW: 2600,
@@ -318,7 +327,20 @@ const MEMBER_IDENTITY = (ctx: PromptContext): string => {
  * 为什么单独一段而不是并进 delegation：这两个工具集并存时，模型最容易犯的错是
  * 拿子代理当长期员工用（用完就没了，用户看不到过程），或拿员工干一次性并行活（成本高）。
  */
-const STAFF_POLICY = `关于员工（staff_*，长期的小弟，不是一次性子代理）：
+/**
+ * 主 agent 的"调度者"定位（用户 2026-12-09 明确：甲维斯不自己做具体开发/测试，
+ * 否则会话膨胀、精度下降）。
+ *
+ * 只改提示词、不删工具：工具仍在，但行为上要求把执行类工作全部派出去。
+ */
+const LEAD_COORDINATOR = `你是**调度者**，不是执行者：
+- 具体的开发、写文件、跑命令、测试、构建、调试，一律通过员工（staff_* + 任务板）或一次性子代理（subagent）完成；**你不要自己动手写代码或跑命令**。
+- 你负责：拆解需求、写清验收标准、派活、验收证据、维护长期记忆（L3/L2/L1）与技能沉淀、对外沟通。
+- 可以自己做的只有**只读动作**：读文件、搜索、看日志、看任务板/员工状态。
+- 收到员工汇报先核对证据：合格才收；不合格退回或补建任务，不要自己上手补做。
+- 会话膨胀会降低精度：每一轮只保留判断所需的信息，过程与原始输出交给员工；关键结论落成记忆/沉淀。`;
+
+const STAFF_POLICY = `关于员工（staff_*，长期的小弟，不是一次性子代理；你是调度者，不是执行者）：
 - 子代理（subagent / subagent_fork）是**一次性**的：你派它并行干一段活，结果回到你这一轮，用完即弃。
 - 员工（staff_hire）是**长期**的：有自己的会话、日志和长期记忆，用户可以在左侧看到它的完整过程；适合"长期负责一件事 / 要留档 / 需要用户随时查看"的任务。
 - 雇人时写清楚：名字、角色（presets 里的档位）、第一件要做的事。不要雇了不派活。
@@ -507,6 +529,18 @@ export function defaultSystemPromptRegistry(capabilities: DefaultPromptCapabilit
         if (kind === "member") return MEMBER_IDENTITY(ctx);
         return kind === "subagent" ? CHILD_IDENTITY(ctx) : IDENTITY;
       },
+    })
+    // 主 agent 调度者定位：只在 lead、且有员工工具、且配置打开时出现。
+    // 只改提示词，不删工具（用户明确选择）。
+    .add({
+      id: "lead-coordinator",
+      order: SECTION_ORDERS.LEAD_COORDINATOR,
+      render: (ctx) =>
+        agentKind(ctx) === "lead" &&
+        ctx.features?.leadCoordinator === true &&
+        hasTool(ctx, "staff_hire", "staff_list", "staff_message")
+          ? LEAD_COORDINATOR
+          : "",
     })
     // 员工纪律：只在主级、且真的注册了 staff_* 工具时出现
     .add({

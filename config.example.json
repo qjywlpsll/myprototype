@@ -6,6 +6,8 @@
   "memoryDistillOnCompact": true,
   "memoryAutoL2": true,
   "memoryL2MinFacts": 3,
+  "craft": true,
+  "leadCoordinator": true,
   "sandboxMode": "workspace-write",
   "sandboxShell": false,
   "staff": {

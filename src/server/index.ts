@@ -71,6 +71,8 @@ import { createAskUserTool } from "../tools/ask-user.ts";
 import { createWebFetchTool, createWebSearchTool } from "../tools/web.ts";
 import { createSkillTool } from "../tools/skill.ts";
 import { createMemoryTools } from "../tools/memory.ts";
+import { createCraftTools } from "../tools/craft.ts";
+import { createMemoryApi } from "./memory-api.ts";
 import { buildL3Block, MEMORY_DIR } from "../core/memory.ts";
 import { distill } from "../core/memory-distill.ts";
 import { InstructionSet } from "../core/instructions.ts";
@@ -92,7 +94,8 @@ import { foldQuestions, lateAnswerText, readAnswers, validateAnswers } from "../
 import { SubagentHub, createSubagentTool, createSendMessageTool, createInterruptAgentTool } from "../subagent/hub.ts";
 import { createWorkflowTool } from "../workflow/tool.ts";
 import { StaffRuntime } from "../staff/runtime.ts";
-import { readRegistry as readStaffRegistry } from "../staff/store.ts";
+import { appendSessionReport, takeSessionReports } from "../staff/reports.ts";
+import { readRegistry as readStaffRegistry, findEmployee as findStaffEmployee, updateEmployee as updateStaffEmployee } from "../staff/store.ts";
 import { TaskStore } from "../team/task-store.ts";
 import { TaskDispatcher } from "../team/dispatcher.ts";
 import { TriggerService } from "../triggers/service.ts";
@@ -303,7 +306,27 @@ const staffPendingReports: string[] = [];
  * 绕过了 `currentRun` 的互斥与事件广播；紧接着用户点发送就会两个 drive 抢同一条会话
  * （2026-12-03 的真实 400 事故就是这个形状）。`startRun` 自带 `if (currentRun) throw`。
  */
-function wakeLeaderWith(text: string, source: string): boolean {
+function wakeLeaderWith(text: string, source: string, targetSessionId?: string): boolean {
+  const currentId = currentRun?.session.id ?? activeSession?.id;
+  // 员工被改绑到某个固定会话，而它不是当前 leader：不能为了投递切换用户正在看的会话，
+  // 先落持久队列，等该会话下一次 startRun 用 preloadDelivery 注入。
+  if (targetSessionId && targetSessionId !== currentId) {
+    if (appendSessionReport(targetSessionId, text, source, SESSIONS_DIR)) {
+      broadcast({
+        type: "staff/report-queued",
+        level: "info",
+        sessionId: targetSessionId,
+        message: `有一条员工汇报已排队，等会话 ${targetSessionId} 下一轮开始时注入。`,
+      });
+      return true;
+    }
+    // 队列写失败：宁可投给当前 leader，也不丢这条汇报
+    broadcast({
+      type: "notice",
+      level: "warn",
+      message: `定向汇报排队失败，已改投当前 leader（目标会话 ${targetSessionId}）。`,
+    });
+  }
   if (currentRun) {
     void currentRun.agent.deliver(text, source);
     return true;
@@ -742,6 +765,9 @@ async function startRun(
     if (cfg.memory) {
       for (const tool of createMemoryTools({ dir: memoryDir })) reg.add(tool);
     }
+    if (cfg.craft) {
+      for (const tool of createCraftTools({ dir: memoryDir })) reg.add(tool);
+    }
     /**
      * 联网工具：**必须放在 baseTools 里，不能只加给根 agent。**
      *
@@ -925,6 +951,7 @@ async function startRun(
     retryPolicy: { maxRetries: cfg.llmMaxRetries, baseDelayMs: cfg.llmRetryBaseDelayMs, maxDelayMs: cfg.llmRetryMaxDelayMs },
     runtimeContext: cfg.runtimeContext,
     planModeStrict: cfg.planModeStrict,
+    leadCoordinator: cfg.leadCoordinator,
     sandbox: {
       mode: cfg.sandboxMode,
       workspaceRoot: cfg.cwd,
@@ -984,6 +1011,10 @@ async function startRun(
   // 这里包含两类：员工自己的 pendingReports（它判定"leader 忙"时排的），
   // 以及 wakeLeaderWith 在竞态下回落的 staffPendingReports。
   for (const text of staffRuntime?.takePendingReports() ?? []) {
+    agent.preloadDelivery(text, "staff");
+  }
+  // 定向到本会话、但送达时它还不是活动会话的员工汇报：从持久队列取出，一起预置。
+  for (const text of takeSessionReports(session.id, SESSIONS_DIR)) {
     agent.preloadDelivery(text, "staff");
   }
   for (const text of staffPendingReports.splice(0, staffPendingReports.length)) {
@@ -1110,6 +1141,20 @@ async function readBody(req: http.IncomingMessage): Promise<Record<string, unkno
   const text = Buffer.concat(chunks).toString("utf8");
   if (!text.trim()) return {};
   return JSON.parse(text) as Record<string, unknown>;
+}
+
+/** 记忆看板的数据层：按当前配置解析 memoryDir，员工列表跟随 Host 运行时。 */
+function memoryApi() {
+  const cfg = loadConfig();
+  const memoryDir = cfg.memoryDir ? path.resolve(cfg.cwd, cfg.memoryDir) : MEMORY_DIR;
+  return createMemoryApi({
+    memoryDir,
+    sessionsDir: SESSIONS_DIR,
+    employees: () =>
+      staffRuntime
+        ? staffRuntime.list()
+        : readStaffRegistry().employees.map((e) => ({ ...e, status: "offline" as const })),
+  });
 }
 
 // ─────────────────────── 定时任务（Host 级） ───────────────────────
@@ -1524,6 +1569,44 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { enabled: Boolean(staffRuntime), employees });
   }
 
+  // 改员工汇报对象：target="active"（跟随当前会话）或具体主会话 id。
+  if (route === "/api/staff/report-target" && req.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch {
+      return json(res, 400, { error: "请求体不是合法 JSON" });
+    }
+    const name = String(body.name ?? "").trim();
+    const target = String(body.target ?? "").trim();
+    if (!name) return json(res, 400, { error: "name 不能为空" });
+    if (staffRuntime) {
+      const result = staffRuntime.rebind(name, target);
+      if (!result.ok) return json(res, 400, { error: result.error });
+      return json(res, 200, { ok: true, employee: result.employee });
+    }
+    // 没启用 staff 的宿主：直接改注册表（离线也只读列员工，但改绑仍要能落盘）
+    const registry = readStaffRegistry();
+    const employee = findStaffEmployee(registry, name);
+    if (!employee) return json(res, 404, { error: `没有叫「${name}」的员工` });
+    if (target && target !== "active" && target !== "current") {
+      if (!SESSION_ID_RE.test(target)) return json(res, 400, { error: "会话 id 不合法" });
+      if (registry.employees.some((e) => e.sessionId === target)) {
+        return json(res, 400, { error: "不能指向员工自己的会话（会形成回环）" });
+      }
+      if (sessionLogPaths(target, SESSIONS_DIR).length === 0) {
+        return json(res, 400, { error: `会话不存在：${target}` });
+      }
+    }
+    const updated = updateStaffEmployee(
+      employee.id,
+      { reportTo: target && target !== "active" && target !== "current" ? target : undefined },
+      SESSIONS_DIR,
+    );
+    if (!updated) return json(res, 500, { error: "更新注册表失败" });
+    return json(res, 200, { ok: true, employee: updated });
+  }
+
   // 任务板（右侧面板）：只读列表；任务的创建/取消由 leader 通过 task_* 工具完成。
   if (route === "/api/tasks" && req.method === "GET") {
     const tasks = taskStore?.list() ?? [];
@@ -1544,6 +1627,117 @@ const server = http.createServer(async (req, res) => {
       events: triggerService?.listEvents(50) ?? [],
       timers: triggerService?.listTimers() ?? [],
     });
+  }
+
+  // ─────────────────────── 记忆看板（只读 + L3/craft 写入） ───────────────────────
+  if (route === "/api/memory/state" && req.method === "GET") {
+    try {
+      return json(res, 200, memoryApi().state(url.searchParams.get("scope") ?? undefined));
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (route === "/api/memory/l2" && req.method === "GET") {
+    const id = url.searchParams.get("id") ?? "";
+    try {
+      return json(res, 200, memoryApi().scene(id));
+    } catch (err) {
+      return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (route === "/api/memory/l1" && req.method === "GET") {
+    try {
+      return json(
+        res,
+        200,
+        memoryApi().facts({
+          ...(url.searchParams.get("q") ? { q: url.searchParams.get("q")! } : {}),
+          ...(url.searchParams.get("scope") ? { scope: url.searchParams.get("scope")! } : {}),
+          ...(url.searchParams.get("kind") ? { kind: url.searchParams.get("kind")! } : {}),
+          ...(url.searchParams.get("status") ? { status: url.searchParams.get("status")! } : {}),
+          ...(url.searchParams.get("limit") ? { limit: Number(url.searchParams.get("limit")) } : {}),
+        }),
+      );
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (route === "/api/memory/trace" && req.method === "GET") {
+    const id = url.searchParams.get("id") ?? "";
+    try {
+      return json(res, 200, memoryApi().trace(id));
+    } catch (err) {
+      return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (route === "/api/memory/l3" && req.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch {
+      return json(res, 400, { error: "请求体不是合法 JSON" });
+    }
+    try {
+      const result = memoryApi().saveL3({
+        scope: body.scope ? String(body.scope) : "team",
+        content: String(body.content ?? ""),
+        ...(body.reason ? { reason: String(body.reason) } : {}),
+      });
+      if (!result.ok) return json(res, 400, { error: result.reason ?? "写入被拒绝" });
+      broadcast({ type: "memory/changed", layer: "l3", scope: result.scope });
+      return json(res, 200, { ok: true, chars: result.chars, scope: result.scope });
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (route === "/api/memory/craft" && req.method === "GET") {
+    try {
+      const api = memoryApi();
+      const id = url.searchParams.get("id");
+      if (id) {
+        const entry = api.craftRead(id);
+        return entry ? json(res, 200, { entry }) : json(res, 404, { error: `没有 id 为 ${id} 的沉淀条目` });
+      }
+      return json(
+        res,
+        200,
+        api.craftList({
+          ...(url.searchParams.get("q") ? { q: url.searchParams.get("q")! } : {}),
+          ...(url.searchParams.get("kind") ? { kind: url.searchParams.get("kind")! } : {}),
+          ...(url.searchParams.get("limit") ? { limit: Number(url.searchParams.get("limit")) } : {}),
+        }),
+      );
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (route === "/api/memory/craft" && req.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = await readBody(req);
+    } catch {
+      return json(res, 400, { error: "请求体不是合法 JSON" });
+    }
+    try {
+      const result = memoryApi().craftSave({
+        ...(body.id ? { id: String(body.id) } : {}),
+        ...(body.kind ? { kind: String(body.kind) } : {}),
+        title: String(body.title ?? ""),
+        keywords: Array.isArray(body.keywords) ? (body.keywords as unknown[]).map((k) => String(k)) : [],
+        body: String(body.body ?? ""),
+      });
+      if (!result.ok || !result.entry) return json(res, 400, { error: result.reason ?? "保存失败" });
+      broadcast({ type: "memory/changed", layer: "craft", id: result.entry.id });
+      return json(res, 200, { ok: true, entry: result.entry });
+    } catch (err) {
+      return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   // 外部 webhook → 触发事件 → 任务（阶段 A）。必须带 token；默认拒绝（安全默认）。

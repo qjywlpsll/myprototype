@@ -61,6 +61,7 @@
                 <option value="trust">trust</option>
               </select>
             </label>
+            <button id="memoryBtn" class="btn ghost" title="记忆看板：L3 身份 / L2 场景 / L1 事实 / 技能沉淀 / 员工">记忆</button>
             <button id="sideToggle" class="icon-btn side-toggle" title="信息面板" aria-label="信息面板">▤</button>
             <button id="stopBtn" class="btn danger" disabled>停止</button>
           </div>
@@ -167,6 +168,27 @@
         </footer>
       </div>
     </div>
+
+    <aside id="memoryPanel" class="memory-panel" aria-hidden="true">
+      <header class="memory-head">
+        <div class="memory-title">记忆看板 <span id="memoryScopeLabel" class="badge">甲维斯</span></div>
+        <div class="memory-actions">
+          <select id="memoryScope" class="memory-scope" title="选择记忆作用域：甲维斯（团队）/ 员工 / 其他角色"></select>
+          <button id="memoryRefresh" class="btn ghost" type="button">刷新</button>
+          <button id="memoryClose" class="btn ghost" type="button">关闭</button>
+        </div>
+      </header>
+      <div class="memory-tabs" id="memoryTabs">
+        <button class="memory-tab on" data-tab="l3" type="button">L3 身份</button>
+        <button class="memory-tab" data-tab="l2" type="button">L2 场景</button>
+        <button class="memory-tab" data-tab="l1" type="button">L1 事实</button>
+        <button class="memory-tab" data-tab="craft" type="button">技能沉淀</button>
+        <button class="memory-tab" data-tab="staff" type="button">员工</button>
+      </div>
+      <div id="memoryBody" class="memory-body">
+        <div class="memory-empty">加载中…</div>
+      </div>
+    </aside>
 
     <div id="toast" class="toast hidden"></div>
 

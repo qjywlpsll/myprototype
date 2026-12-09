@@ -12,6 +12,7 @@
 
 import { Session } from "../core/session.ts";
 import { SESSIONS_DIR } from "../core/paths.ts";
+import { sessionLogPaths } from "../core/session-storage.ts";
 import type { Agent } from "../core/loop.ts";
 import type { Tool } from "../domain/index.ts";
 import type { TaskDispatcher, TaskWorkerPool } from "../team/dispatcher.ts";
@@ -24,13 +25,15 @@ import { findEmployee, readRegistry, staffDir, writeRegistry, updateEmployee } f
 import { createStaffTools, type StaffController } from "./tools.ts";
 import type { Employee } from "./types.ts";
 
-export interface StaffRuntimeOptions extends Omit<StaffAssemblyDeps, "report"> {
-  /** 员工上限（0 = 不限） */
+/** 会话 id 规则（与 server 的 SESSION_ID_RE 保持一致；汇报定向目标要校验）。 */
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export interface StaffRuntimeOptions extends Omit<StaffAssemblyDeps, "report"> {  /** 员工上限（0 = 不限） */
   maxMembers: number;
   /** 回报正文上限（字符，0 = 不限） */
   reportMaxChars: number;
-  /** 把一条消息交给 leader；返回 true = 已投递，false = 先排队等 leader 下一轮开始前送达 */
-  deliverToLeader: (text: string, source: string) => boolean;
+  /** 把一条消息交给 leader；targetSessionId 是员工 reportTo 指定的会话（缺省=当前活动会话） */
+  deliverToLeader: (text: string, source: string, targetSessionId?: string) => boolean;
   sessionsDir?: string;
   /** 团队任务库（启用任务板时传；员工会拿到 task_* 工具） */
   taskStore?: TaskStore;
@@ -245,6 +248,40 @@ export class StaffRuntime implements StaffController {
     };
   }
 
+  /**
+   * 改员工的汇报对象。
+   *
+   * target:
+   * - "" / "active" / "current"：清空，跟随当前活动主会话（新开会话会自动跟过去）；
+   * - 具体 session id：固定投递；必须存在、且不能是员工自己的会话（防成环）。
+   */
+  rebind(
+    nameOrId: string,
+    target: string,
+  ): { ok: true; employee: Employee } | { ok: false; error: string } {
+    const employee = findEmployee(readRegistry(this.sessionsDir), nameOrId);
+    if (!employee) return { ok: false, error: `没有叫「${nameOrId}」的员工。` };
+    const value = (target ?? "").trim();
+    if (!value || value === "active" || value === "current") {
+      const updated = updateEmployee(employee.id, { reportTo: undefined }, this.sessionsDir);
+      this.emitChanged();
+      return updated
+        ? { ok: true, employee: updated }
+        : { ok: false, error: "更新注册表失败。" };
+    }
+    if (!SESSION_ID_RE.test(value)) return { ok: false, error: `会话 id 不合法："${value}"` };
+    const registry = readRegistry(this.sessionsDir);
+    if (registry.employees.some((e) => e.sessionId === value)) {
+      return { ok: false, error: "不能把员工汇报对象指向员工自己的会话（会形成回环）。" };
+    }
+    if (sessionLogPaths(value, this.sessionsDir).length === 0) {
+      return { ok: false, error: `会话不存在：${value}` };
+    }
+    const updated = updateEmployee(employee.id, { reportTo: value }, this.sessionsDir);
+    this.emitChanged();
+    return updated ? { ok: true, employee: updated } : { ok: false, error: "更新注册表失败。" };
+  }
+
   /** 员工决定汇报时调用（staff_report 工具 → 这里）。 */
   report(employee: Employee, summary: string): void {
     const max = this.opts.reportMaxChars;
@@ -252,7 +289,10 @@ export class StaffRuntime implements StaffController {
     const text =
       `[员工汇报] ${employee.name}（${employee.roleLabel}）\n${body}\n` +
       `（员工会话：${employee.sessionId}，可在 Web 左侧点开看完整过程）`;
-    const delivered = this.opts.deliverToLeader(text, `staff:${employee.id}`);
+    // 汇报时重新读一次注册表：员工可能在跑的过程中被用户改绑了汇报对象。
+    const fresh = findEmployee(readRegistry(this.sessionsDir), employee.id) ?? employee;
+    const target = fresh.reportTo && fresh.reportTo !== "active" ? fresh.reportTo : undefined;
+    const delivered = this.opts.deliverToLeader(text, `staff:${employee.id}`, target);
     if (!delivered) this.pendingReports.push(text);
     this.opts.emit("staff/report", {
       name: employee.name,

@@ -108,8 +108,17 @@ export interface SourceRef {
 export interface AtomicMemory {
   id: string;
   layer: "l1";
+  /** 关键词条目：正文就是关键词本身；结论条目：一句话结论/事实 */
+  kind?: "keyword" | "conclusion";
   text: string;
   tags: string[];
+  /**
+   * 关键词（蒸馏产出，用于按关键词聚合成 L2 场景）。
+   * 关键词条目里通常只有自己；旧数据为空数组（看板回退显示 tags）。
+   */
+  keywords?: string[];
+  /** 关键词条目的一句话说明（仅 kind=keyword 时有值） */
+  note?: string;
   /** 所属角色（sales / dev / ...）；空表示团队级 */
   role?: string;
   /** 所属客户，用于把同一家客户的事实聚起来 */
@@ -136,6 +145,8 @@ export interface L2Revision {
   title: string;
   summary: string;
   tags: string[];
+  /** 这一版的关键词（用于按关键词维度检索与看板展示） */
+  keywords?: string[];
   updatedAt: string;
   /** 本版本开始生效的时间 */
   validFrom?: string;
@@ -160,6 +171,8 @@ export interface SceneMemoryMeta {
   /** 摘要：只用于检索命中，不常驻上下文 */
   summary: string;
   tags: string[];
+  /** 场景关键词（由 L1 关键词条目聚合而来，用于按维度召回） */
+  keywords?: string[];
   path: string;
   updatedAt: string;
   sourceSeqs: SourceRef[];
@@ -301,6 +314,30 @@ function clientPath(base: string, role: string, client: string): string {
 
 const SOURCE_REFS_MAX = 200;
 
+/** 单条 L1 最多带多少个关键词（看板按它聚合，太多就不是关键词了）。 */
+const L1_KEYWORDS_MAX = 12;
+const KEYWORD_MAX_CHARS = 40;
+
+function normalizeKeywords(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const text = String(item ?? "").trim().replace(/\s+/g, " ");
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text.length > KEYWORD_MAX_CHARS ? text.slice(0, KEYWORD_MAX_CHARS) : text);
+    if (out.length >= L1_KEYWORDS_MAX) break;
+  }
+  return out;
+}
+
+function normalizeKind(value: unknown): "keyword" | "conclusion" | undefined {
+  return value === "keyword" || value === "conclusion" ? value : undefined;
+}
+
 function normalizeSourceRefs(value: unknown): SourceRef[] {
   if (!Array.isArray(value)) return [];
   const out: SourceRef[] = [];
@@ -330,6 +367,12 @@ function normalizeAtomicMemory(raw: unknown, fallbackId?: string): AtomicMemory 
   m.layer = "l1";
   m.text = text;
   m.tags = Array.isArray(raw.tags) ? raw.tags.map((t) => String(t)) : [];
+  m.keywords = normalizeKeywords(raw.keywords);
+  const kind = normalizeKind(raw.kind);
+  if (kind) m.kind = kind;
+  else delete m.kind;
+  if (typeof raw.note === "string" && raw.note.trim()) m.note = raw.note.trim().slice(0, 120);
+  else delete m.note;
   m.sourceSeqs = normalizeSourceRefs(raw.sourceSeqs);
   m.promptVersion = typeof raw.promptVersion === "string" ? raw.promptVersion : "legacy";
   m.createdAt = typeof raw.createdAt === "string" ? raw.createdAt : "";
@@ -350,6 +393,7 @@ function normalizeL2Revision(raw: unknown): L2Revision | undefined {
     title: typeof raw.title === "string" ? raw.title : "",
     summary: typeof raw.summary === "string" ? raw.summary : "",
     tags: Array.isArray(raw.tags) ? raw.tags.map((t) => String(t)) : [],
+    keywords: normalizeKeywords(raw.keywords),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
     ...(typeof raw.validFrom === "string" ? { validFrom: raw.validFrom } : {}),
     ...(typeof raw.validTo === "string" ? { validTo: raw.validTo } : {}),
@@ -377,6 +421,7 @@ function normalizeSceneMeta(raw: unknown, fallbackId?: string): SceneMemoryMeta 
   meta.title = typeof raw.title === "string" ? raw.title : "（未命名场景）";
   meta.summary = typeof raw.summary === "string" ? raw.summary : "";
   meta.tags = Array.isArray(raw.tags) ? raw.tags.map((t) => String(t)) : [];
+  meta.keywords = normalizeKeywords(raw.keywords);
   meta.path = typeof raw.path === "string" ? raw.path : "";
   meta.updatedAt = updatedAt;
   meta.revision = revision;
@@ -507,6 +552,48 @@ export function buildL3Block(
   return { text, chars: text.length, hasTeam: Boolean(team), hasRole: Boolean(role) };
 }
 
+/**
+ * 读 L3 变更历史（scope 缺省 = 全部；limit 取最近 N 条）。
+ * 坏行跳过；文件不存在返回空数组。
+ */
+export function readL3History(
+  scope?: string,
+  limit: number = 20,
+  dir: string = MEMORY_DIR,
+): L3HistoryEntry[] {
+  const file = memoryPaths(dir).l3History;
+  if (!fs.existsSync(file)) return [];
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(file, "utf8").split("\n");
+  } catch {
+    return [];
+  }
+  const out: L3HistoryEntry[] = [];
+  for (const raw of lines) {
+    if (!raw.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const entryScope = parsed.scope === "role" ? "role" : "team";
+    if (scope && scope !== "team" && !(entryScope === "role" && parsed.role === scope)) continue;
+    if (scope === "team" && entryScope !== "team") continue;
+    out.push({
+      at: typeof parsed.at === "string" ? parsed.at : "",
+      scope: entryScope,
+      ...(typeof parsed.role === "string" ? { role: parsed.role } : {}),
+      reason: typeof parsed.reason === "string" ? parsed.reason : "",
+      chars: Number(parsed.chars) || 0,
+      ...(typeof parsed.previous === "string" ? { previous: parsed.previous } : {}),
+    });
+  }
+  return out.slice(-Math.max(1, Math.floor(limit)));
+}
+
 // ─────────────────────── L2：场景记忆 ───────────────────────
 
 /** 从 L2 正文文件里剥出 Markdown 正文（跳过我们写的元信息头）。 */
@@ -556,6 +643,7 @@ function renderL2Header(input: {
   revision: number;
   updatedAt: string;
   tags: string[];
+  keywords: string[];
   sourceL1Ids: string[];
 }): string {
   const shownSources = input.sourceL1Ids.slice(0, 40);
@@ -566,6 +654,7 @@ function renderL2Header(input: {
     `- 客户：${input.client}`,
     `- 版本：r${input.revision}`,
     `- 更新：${input.updatedAt}`,
+    ...(input.keywords.length > 0 ? [`- 关键词：${input.keywords.join(" / ")}`] : []),
     ...(input.tags.length > 0 ? [`- 标签：${input.tags.join(" / ")}`] : []),
     ...(shownSources.length > 0
       ? [
@@ -597,6 +686,8 @@ export function writeL2(
     summary: string;
     content: string;
     tags?: string[];
+    /** 场景关键词（通常由 L1 关键词条目聚合而来） */
+    keywords?: string[];
     sourceSeqs?: SourceRef[];
     /** 这篇 L2 汇总自哪些 L1 id（必须硬记录，方便 L2→L1→L0 追溯） */
     sourceL1Ids?: string[];
@@ -622,6 +713,8 @@ export function writeL2(
   const historicalSources = (previous?.history ?? []).flatMap((h) => h.sourceL1Ids);
   const sourceL1Ids = mergeStrings(previous?.sourceL1Ids, historicalSources, input.sourceL1Ids);
   const sourceSeqs = mergeSourceRefs(previous?.sourceSeqs, input.sourceSeqs);
+  // 关键词累计：旧场景的关键词与本次传入做并集（关键词维度只增不减，和 sourceL1Ids 同一口径）
+  const keywords = mergeStrings(previous?.keywords, input.keywords).slice(0, L1_KEYWORDS_MAX);
 
   const previousRevision = previous?.revision ?? 1;
   const revision = previous ? (changed ? previousRevision + 1 : previousRevision) : 1;
@@ -645,6 +738,7 @@ export function writeL2(
       title: previous.title,
       summary: previous.summary,
       tags: [...previous.tags],
+      keywords: [...(previous.keywords ?? [])],
       updatedAt: previous.updatedAt,
       validFrom: previous.validFrom ?? previous.updatedAt,
       validTo: updatedAt,
@@ -675,6 +769,7 @@ export function writeL2(
     revision,
     updatedAt,
     tags: input.tags ?? [],
+    keywords,
     sourceL1Ids,
   });
   writeFileAtomic(file, header + body + "\n");
@@ -687,6 +782,7 @@ export function writeL2(
     title,
     summary: (input.summary ?? "").trim().slice(0, 400),
     tags: input.tags ?? [],
+    keywords,
     path: file,
     updatedAt,
     revision,
@@ -787,7 +883,7 @@ export function recallL2(
   if (!q) return [];
   const terms = q.split(/\s+/).filter(Boolean);
   const scored = listL2(opts).map((m) => {
-    const hay = `${m.title} ${m.summary} ${m.tags.join(" ")} ${m.client ?? ""}`.toLowerCase();
+    const hay = `${m.title} ${m.summary} ${(m.keywords ?? []).join(" ")} ${m.tags.join(" ")} ${m.client ?? ""}`.toLowerCase();
     let score = 0;
     for (const t of terms) if (hay.includes(t)) score += 1;
     return { m, score };
@@ -898,6 +994,10 @@ function l1Id(): string {
 
 export interface L1Draft {
   text: string;
+  /** 关键词条目 or 结论条目；缺省按结论处理 */
+  kind?: "keyword" | "conclusion";
+  keywords?: string[];
+  note?: string;
   tags?: string[];
   role?: string;
   client?: string;
@@ -908,11 +1008,20 @@ export interface L1Draft {
 /** 由 draft 造一条完整的 L1 记录（appendL1 与 supersedeL1 共用）。 */
 function buildL1Entry(draft: L1Draft): AtomicMemory {
   const text = draft.text.trim();
+  const label = text.length > L1_TEXT_MAX_CHARS ? text.slice(0, L1_TEXT_MAX_CHARS) : text;
+  const normalizedKeywords = normalizeKeywords(draft.keywords);
+  // 关键词条目至少要能被"关键词"检索到：没显式给 keywords 时用词本身。
+  if (draft.kind === "keyword" && normalizedKeywords.length === 0) {
+    normalizedKeywords.push(label.slice(0, 40));
+  }
   return {
     id: l1Id(),
     layer: "l1",
-    text: text.length > L1_TEXT_MAX_CHARS ? text.slice(0, L1_TEXT_MAX_CHARS) : text,
+    ...(draft.kind ? { kind: draft.kind } : {}),
+    text: label,
     tags: draft.tags ?? [],
+    keywords: normalizedKeywords,
+    ...(draft.note?.trim() ? { note: draft.note.trim().slice(0, 120) } : {}),
     ...(draft.role ? { role: draft.role } : {}),
     ...(draft.client ? { client: draft.client } : {}),
     sourceSeqs: draft.sourceSeqs ?? [],
@@ -1128,7 +1237,7 @@ export function searchL1(
     .filter((m) => !opts.role || !m.role || m.role === opts.role)
     .filter((m) => !opts.client || m.client === opts.client)
     .map((m) => {
-      const hay = `${m.text} ${m.tags.join(" ")} ${m.client ?? ""}`.toLowerCase();
+      const hay = `${m.text} ${m.note ?? ""} ${(m.keywords ?? []).join(" ")} ${m.tags.join(" ")} ${m.client ?? ""}`.toLowerCase();
       let score = 0;
       for (const t of terms) if (hay.includes(t)) score += 1;
       if (m.absorbed) score *= 0.5;
@@ -1156,6 +1265,31 @@ export function traceMemory(id: string, dir: string = MEMORY_DIR): SourceRef[] |
   const meta = findL2Meta(id, dir);
   if (meta) return meta.sourceSeqs;
   return undefined;
+}
+
+/** 按 id 找一条 L1（正式库 → 候选池 → 归档；找不到返回 undefined）。 */
+export function findL1ById(id: string, dir: string = MEMORY_DIR): AtomicMemory | undefined {
+  if (!id) return undefined;
+  return (
+    readL1({ dir }).find((m) => m.id === id) ??
+    readL1({ approved: false, dir }).find((m) => m.id === id) ??
+    readL1Archive({ dir }).find((m) => m.id === id)
+  );
+}
+
+/** 按 id 批量找 L1（保持传入顺序；找不到的 id 跳过）。 */
+export function readL1ByIds(ids: readonly string[], dir: string = MEMORY_DIR): AtomicMemory[] {
+  if (ids.length === 0) return [];
+  const pool = new Map<string, AtomicMemory>();
+  for (const m of readL1({ dir })) pool.set(m.id, m);
+  for (const m of readL1({ approved: false, dir })) if (!pool.has(m.id)) pool.set(m.id, m);
+  for (const m of readL1Archive({ dir })) if (!pool.has(m.id)) pool.set(m.id, m);
+  const out: AtomicMemory[] = [];
+  for (const id of ids) {
+    const m = pool.get(id);
+    if (m) out.push(m);
+  }
+  return out;
 }
 
 // ─────────────────────── 标记 L2 已吸收的 L1 ───────────────────────
@@ -1270,6 +1404,17 @@ function mergeIntoActive(target: AtomicMemory, draft: L1Draft): boolean {
   if (seqs.length !== target.sourceSeqs.length) changed = true;
   target.tags = tags;
   target.sourceSeqs = seqs;
+  const keywords = mergeStrings(target.keywords, draft.keywords).slice(0, L1_KEYWORDS_MAX);
+  if (keywords.length !== (target.keywords ?? []).length) changed = true;
+  target.keywords = keywords;
+  if (!target.note && draft.note?.trim()) {
+    target.note = draft.note.trim().slice(0, 120);
+    changed = true;
+  }
+  if (!target.kind && draft.kind) {
+    target.kind = draft.kind;
+    changed = true;
+  }
   if (!target.role && draft.role) {
     target.role = draft.role;
     changed = true;
@@ -1553,6 +1698,9 @@ export function memoryStatus(dir: string = MEMORY_DIR) {
     l1Count: l1.length,
     /** 现行（未失效）L1 条数 */
     l1Active: l1.filter((m) => !isL1Invalid(m)).length,
+    /** 现行关键词条目 / 结论条目 */
+    l1Keywords: l1.filter((m) => !isL1Invalid(m) && m.kind === "keyword").length,
+    l1Conclusions: l1.filter((m) => !isL1Invalid(m) && m.kind !== "keyword").length,
     /** 已失效 L1 条数（被替代/显式 forget，仍保留可溯源） */
     l1Invalid: l1.filter((m) => isL1Invalid(m)).length,
     /** 已归档 L1 条数（不在热库里） */

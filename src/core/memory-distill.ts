@@ -49,16 +49,20 @@ import type { Block, Llm, Message } from "../domain/index.ts";
 import { appendL1, autoPromoteL1, type AtomicMemory } from "./memory.ts";
 import { mergeL1ToL2, type MergeL1Result } from "./memory-l2.ts";
 
-/** 单块蒸馏最多产出几条原子记忆（prompt 与解析都按它封顶）。 */
-export const DISTILL_MAX_ITEMS = 8;
+/** 单块蒸馏最多产出几条结论（prompt 与解析都按它封顶）。 */
+export const DISTILL_MAX_ITEMS = 12;
+/** 单块蒸馏最多产出几个关键词。 */
+export const DISTILL_MAX_KEYWORDS = 8;
 /** 单块喂给蒸馏模型的原文上限（字符）。超了切块，不再头尾截断。 */
 export const DISTILL_INPUT_MAX_CHARS = 24_000;
-/** 单次蒸馏的总事实条数默认上限（所有块合计）。 */
-export const DISTILL_MAX_ITEMS_TOTAL = 64;
+/** 单次蒸馏的总结论条数默认上限（所有块合计）。 */
+export const DISTILL_MAX_ITEMS_TOTAL = 96;
+/** 单次蒸馏的总关键词数默认上限（所有块合计）。 */
+export const DISTILL_MAX_KEYWORDS_TOTAL = 64;
 /** 单次蒸馏最多切几块（防止超长历史把一次压缩放大成几十次模型调用）；0 = 不限。 */
 export const DISTILL_MAX_CHUNKS = 16;
 /** 提炼版本号：改了 prompt 或切块策略就加一，便于定位"哪一代蒸馏出的记忆有问题"。 */
-export const DISTILL_PROMPT_VERSION = "distill-v2";
+export const DISTILL_PROMPT_VERSION = "distill-v3";
 /** 工具调用参数喂给蒸馏模型时的预览长度（原始参数不整段喂）。 */
 export const DISTILL_TOOL_INPUT_PREVIEW_CHARS = 200;
 /** 工具结果喂给蒸馏模型时的预览长度（原始结果不整段喂）。 */
@@ -68,27 +72,30 @@ export const DISTILL_TOOL_RESULT_SKIP_CHARS = 2_000;
 
 export const DISTILL_INSTRUCTION = `你是一个记忆蒸馏器。下面是一段**即将被压缩掉**的对话原文。
 
-你的任务：从中提炼出**最多 ${DISTILL_MAX_ITEMS} 条**原子事实，供以后检索使用。
+你的任务：从中提炼两类**长期有价值**的记忆，不要写成"五六个关键事件的年表"：
+1. **关键词**：实体、技术、项目、决策主题、环境/路径/约束的短名（2-12 字）。
+2. **关键结论**：一条一事、独立可理解的一句话结论/事实。
 
-## 什么叫原子事实
-一句话，独立可理解，不需要上下文就能看懂。形如：
-- 「ACME 服装的预算上限是 8 万，决策人是运营总监」
-- 「用户明确要求不要提交 git 代码」
-- 「harness 在 Windows 上没有物理沙箱，shell 的边界是审批」
+## 关键词（keywords）
+- 每个关键词给一个短说明（note），解释它在本段里指什么。
+- 关键词要能被以后单独搜索到；不要写"这个""那个"这种无信息量的词。
+- 每个关键词若属于某个具体客户/项目/研究方向，必须带 client（2-20 字短名）。
 
-## 必须遵守
-1. **只提炼真的出现在原文里的事**。原文没说的，一个字都不要补。
-2. 不要提炼过程（"我们试了三次才成功"），只提炼**结论和事实**。
-3. 不要提炼能从别处轻易推出的事（"用户在写代码"这种）。
-4. 不要提炼闲聊、寒暄、工具调用噪音。
-5. 每条不超过 100 字。宁少勿滥 —— **没有值得记的就返回空数组**。
-6. 每条事实若属于某个具体客户/项目/研究方向，**必须带 client**（2–20 字短名，如 "ACME"、"微信AI客服"、"企业AI落地调研"）；判断不出来才省略。client 是 L2 场景记忆的归组键。
+## 关键结论（conclusions）
+- 一句话，独立可理解，不需要上下文就能看懂。
+- 保留：用户明确说出的约束/否定项（逐字保留"不要/不许/必须/只能"）、做出的决定及理由、验证过的结论、关键数字/路径/端口/账号位置、用户纠正过的错误认知。
+- 不要提炼：过程（"我们试了三次才成功"）、闲聊、工具调用噪音、模型自己的推测、能从别处轻易推出的事。
+- 不要为了凑数把多条结论合并成一条"事件"；宁可少而准。
+- 每条结论带上它对应的关键词（keywords 数组）；属于某个 client 时带 client。
 
 ## 输出格式
-只输出一个 JSON 数组，不要任何解释、不要 markdown 代码块：
-[{"text":"...","tags":["..."],"client":"客户名或省略"}]
+只输出一个 JSON 对象，不要任何解释、不要 markdown 代码块：
+{"keywords":[{"term":"关键词","note":"一句话说明","client":"客户名或省略"}],"conclusions":[{"text":"一句话结论","keywords":["关键词"],"tags":["2到4个短标签"],"client":"客户名或省略"}]}
 
-如果不是 JSON 数组，就等于这次蒸馏失败。`;
+## 硬规则
+- 原文没有的，一个字都不要编造。
+- 如果原文确实没有值得记的，输出 {"keywords":[],"conclusions":[]}。
+- 同一块内若出现约束/否定项/验收标准，至少输出一条对应结论：逐字保留数值、否定词、路径，不许概括改写。`;
 
 export interface DistillOptions {
   /** 被遮蔽区域的原文消息 */
@@ -105,8 +112,10 @@ export interface DistillOptions {
   autoL2?: boolean;
   /** L2 合成的场景事实阈值（默认 3；已有场景为 max(2, 阈值-1)） */
   l2MinFacts?: number;
-  /** 单次蒸馏总事实上限（覆盖 env/常量；主要给测试和特殊装配用） */
+  /** 单次蒸馏总结论上限（覆盖 env/常量；主要给测试和特殊装配用） */
   maxItemsTotal?: number;
+  /** 单次蒸馏总关键词上限（覆盖 env/常量） */
+  maxKeywordsTotal?: number;
   /** 单次蒸馏切块上限（覆盖 env/常量；0 = 不限） */
   maxChunks?: number;
   /** 事件发射器（可选） */
@@ -114,8 +123,10 @@ export interface DistillOptions {
 }
 
 export interface DistillResult {
-  /** 写进候选池的条目 */
+  /** 写进候选池的条目（结论） */
   written: AtomicMemory[];
+  /** 写进候选池的条目（关键词） */
+  keywordsWritten: AtomicMemory[];
   /** 因为重复出现达到阈值、这次被顺带转正进正式库的条目 */
   promoted: AtomicMemory[];
   /** L1 写完后自动合成/更新的 L2 场景记忆 */
@@ -147,9 +158,14 @@ function positiveIntFromEnv(raw: string | undefined, fallback: number): number {
   return Math.floor(n);
 }
 
-/** 单次蒸馏总事实上限：默认 64，env `HARNESS_DISTILL_MAX_ITEMS_TOTAL` 覆盖。 */
+/** 单次蒸馏总事实上限：默认 96，env `HARNESS_DISTILL_MAX_ITEMS_TOTAL` 覆盖。 */
 export function distillMaxItemsTotal(env: EnvLike = process.env): number {
   return Math.max(1, positiveIntFromEnv(env.HARNESS_DISTILL_MAX_ITEMS_TOTAL, DISTILL_MAX_ITEMS_TOTAL));
+}
+
+/** 单次蒸馏总关键词上限：默认 64，env `HARNESS_DISTILL_MAX_KEYWORDS_TOTAL` 覆盖。 */
+export function distillMaxKeywordsTotal(env: EnvLike = process.env): number {
+  return Math.max(1, positiveIntFromEnv(env.HARNESS_DISTILL_MAX_KEYWORDS_TOTAL, DISTILL_MAX_KEYWORDS_TOTAL));
 }
 
 /** 单次蒸馏切块上限：默认 16，env `HARNESS_DISTILL_MAX_CHUNKS` 覆盖（0 = 不限）。 */
@@ -279,63 +295,165 @@ function sampleChunks(chunks: readonly string[], maxChunks: number): { selected:
 }
 
 /**
- * 当前块的事实配额。
+ * 当前块的配额。
  *
  * 用 floor 而不是 ceil：宁可少用总上限，也要保证**每一块都分得到至少 1 条**，
- * 这样尾部的块不会因为前面的块把 64 条额度吃光而永远轮不到（那等于又丢中间/尾部）。
- * 块数 ≤ 8 时 floor 的结果会 ≥ 8，再被 `DISTILL_MAX_ITEMS` 封回 8 —— 与原行为一致。
+ * 这样尾部的块不会因为前面的块把总额度吃光而永远轮不到（那等于又丢中间/尾部）。
  */
-function perChunkQuota(remainingTotal: number, chunksLeft: number): number {
+function perChunkQuota(
+  remainingTotal: number,
+  chunksLeft: number,
+  maxPerChunk: number = DISTILL_MAX_ITEMS,
+): number {
   const fair = Math.floor(remainingTotal / Math.max(1, chunksLeft));
-  return Math.max(1, Math.min(DISTILL_MAX_ITEMS, fair));
+  return Math.max(1, Math.min(maxPerChunk, fair));
 }
 
 interface ParsedFact {
   text: string;
   tags: string[];
+  keywords: string[];
+  client?: string;
+}
+
+interface ParsedKeyword {
+  term: string;
+  note?: string;
+  tags: string[];
   client?: string;
 }
 
 interface ParsedItems {
+  keywords: ParsedKeyword[];
   items: ParsedFact[];
-  /** 是否真的解析出了 JSON 数组（`[]` 也算合法，只是没有事实） */
+  /** 是否真的解析出了 JSON（`[]` / 空对象也算合法，只是没有内容） */
   valid: boolean;
 }
 
-/** 宽容解析：模型可能包了 ```json ``` 或加了说明文字。 */
+function stringArray(value: unknown, max = 12): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const text = String(item ?? "").trim();
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function parseKeywordItem(raw: unknown): ParsedKeyword | undefined {
+  if (typeof raw === "string") {
+    const term = raw.trim();
+    return term ? { term, tags: [] } : undefined;
+  }
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Record<string, unknown>;
+  const term = String(rec.term ?? rec.keyword ?? rec.name ?? "").trim();
+  if (!term) return undefined;
+  const note = String(rec.note ?? rec.desc ?? rec.description ?? "").trim();
+  const tags = stringArray(rec.tags, 6);
+  const client = typeof rec.client === "string" && rec.client.trim() ? rec.client.trim() : undefined;
+  return {
+    term,
+    ...(note ? { note: note.slice(0, 120) } : {}),
+    tags,
+    ...(client ? { client } : {}),
+  };
+}
+
+function parseFactItem(raw: unknown): ParsedFact | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Record<string, unknown>;
+  const text = typeof rec.text === "string" ? rec.text.trim() : "";
+  if (!text) return undefined;
+  const tags = stringArray(rec.tags, 8);
+  const keywords = stringArray(rec.keywords, 12);
+  const client = typeof rec.client === "string" && rec.client.trim() ? rec.client.trim() : undefined;
+  return { text, tags, keywords, ...(client ? { client } : {}) };
+}
+
+/**
+ * 宽容解析：模型可能包了 ```json ``` 或加了说明文字。
+ * 优先解析新格式（{keywords,conclusions}），失败时回退旧格式（JSON 数组）。
+ */
 function parseItems(raw: string): ParsedItems {
   const trimmed = raw.trim();
-  // 先找 JSON 数组的边界
+  const empty: ParsedItems = { keywords: [], items: [], valid: false };
+
+  // 新格式：对象
+  const objStart = trimmed.indexOf("{");
+  const objEnd = trimmed.lastIndexOf("}");
+  if (objStart !== -1 && objEnd > objStart) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed.slice(objStart, objEnd + 1));
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const rawKeywords = Array.isArray(rec.keywords) ? rec.keywords : [];
+      const rawFacts = Array.isArray(rec.conclusions)
+        ? rec.conclusions
+        : Array.isArray(rec.facts)
+          ? rec.facts
+          : Array.isArray(rec.items)
+            ? rec.items
+            : undefined;
+      if (rawFacts !== undefined || Array.isArray(rec.keywords)) {
+        const keywords: ParsedKeyword[] = [];
+        for (const item of rawKeywords) {
+          const kw = parseKeywordItem(item);
+          if (kw) keywords.push(kw);
+          if (keywords.length >= DISTILL_MAX_KEYWORDS) break;
+        }
+        const items: ParsedFact[] = [];
+        for (const item of rawFacts ?? []) {
+          const fact = parseFactItem(item);
+          if (fact) items.push(fact);
+          if (items.length >= DISTILL_MAX_ITEMS) break;
+        }
+        return { keywords, items, valid: true };
+      }
+      // 单个事实对象（少见）：{text, ...}
+      const single = parseFactItem(rec);
+      if (single) return { keywords: [], items: [single], valid: true };
+    }
+  }
+
+  // 旧格式：JSON 数组（视为 conclusions，没有关键词条目）
   const start = trimmed.indexOf("[");
   const end = trimmed.lastIndexOf("]");
-  if (start === -1 || end === -1 || end <= start) return { items: [], valid: false };
+  if (start === -1 || end === -1 || end <= start) return empty;
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed.slice(start, end + 1));
   } catch {
-    return { items: [], valid: false };
+    return empty;
   }
-  if (!Array.isArray(parsed)) return { items: [], valid: false };
-  const out: ParsedFact[] = [];
+  if (!Array.isArray(parsed)) return empty;
+  const items: ParsedFact[] = [];
   for (const item of parsed) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const text = typeof rec.text === "string" ? rec.text.trim() : "";
-    if (!text) continue;
-    const tags = Array.isArray(rec.tags) ? rec.tags.map((t) => String(t)).filter(Boolean) : [];
-    const client = typeof rec.client === "string" && rec.client.trim() ? rec.client.trim() : undefined;
-    out.push({ text, tags, ...(client ? { client } : {}) });
-    if (out.length >= DISTILL_MAX_ITEMS) break;
+    const fact = parseFactItem(item);
+    if (fact) items.push(fact);
+    if (items.length >= DISTILL_MAX_ITEMS) break;
   }
-  return { items: out, valid: true };
+  return { keywords: [], items, valid: true };
 }
 
 interface ChunkRunResult {
+  keywords: ParsedKeyword[];
   items: ParsedFact[];
   chunks: number;
   chunkCalls: number;
   failedChunks: number;
   duplicates: number;
+  keywordDuplicates: number;
   inputChars: number;
   outputChars: number;
   warnings: string[];
@@ -343,26 +461,31 @@ interface ChunkRunResult {
   fatalError?: string;
 }
 
-/** 逐块蒸馏并汇总事实（纯读；写 L1/L2 由调用方做，保证失败隔离）。 */
+/** 逐块蒸馏并汇总关键词与结论（纯读；写 L1/L2 由调用方做，保证失败隔离）。 */
 async function runChunks(
   opts: DistillOptions,
   chunks: readonly string[],
   maxItemsTotal: number,
+  maxKeywordsTotal: number,
   warnings: string[],
 ): Promise<ChunkRunResult> {
   const items: ParsedFact[] = [];
+  const keywords: ParsedKeyword[] = [];
   const seen = new Set<string>();
+  const keywordSeen = new Map<string, ParsedKeyword>();
   let chunkCalls = 0;
   let failedChunks = 0;
   let duplicates = 0;
+  let keywordDuplicates = 0;
   let inputChars = 0;
   let outputChars = 0;
   const failures: string[] = [];
 
   for (let i = 0; i < chunks.length; i++) {
-    const remaining = maxItemsTotal - items.length;
-    if (remaining <= 0) {
-      warnings.push(`达到单次蒸馏总事实上限 ${maxItemsTotal} 条，跳过剩余 ${chunks.length - i} 块`);
+    const remainingItems = maxItemsTotal - items.length;
+    const remainingKeywords = maxKeywordsTotal - keywords.length;
+    if (remainingItems <= 0 && remainingKeywords <= 0) {
+      warnings.push(`达到单次蒸馏总量上限（结论 ${maxItemsTotal} / 关键词 ${maxKeywordsTotal}），跳过剩余 ${chunks.length - i} 块`);
       break;
     }
     const chunk = chunks[i]!;
@@ -374,7 +497,7 @@ async function runChunks(
         model: opts.model,
         system: DISTILL_INSTRUCTION,
         messages: [{ role: "user", content: [{ type: "text", text: chunk }] }],
-        maxTokens: 2048,
+        maxTokens: 3072,
       });
     } catch (err) {
       // 单块失败不拖累其它块：记一条 warning，继续下一块
@@ -389,27 +512,59 @@ async function runChunks(
 
     const parsed = parseItems(raw);
     if (!parsed.valid) {
-      warnings.push(`第 ${i + 1}/${chunks.length} 块返回的不是 JSON 数组，已跳过`);
+      warnings.push(`第 ${i + 1}/${chunks.length} 块返回的不是 JSON 对象/数组，已跳过`);
       continue;
     }
-    if (parsed.items.length === 0) continue; // 空块正常：模型判断这段没有值得记的
+    if (parsed.items.length === 0 && parsed.keywords.length === 0) continue; // 空块正常
 
-    const quota = perChunkQuota(remaining, chunks.length - i);
-    let taken = 0;
-    for (const item of parsed.items) {
-      if (taken >= quota || items.length >= maxItemsTotal) break;
-      const key = normalizeFactText(item.text);
-      if (seen.has(key)) {
-        duplicates++;
-        continue;
+    // 关键词没有 client 时，用本块结论里出现最多的 client 补齐（保证能归进 L2 场景）
+    const clientCount = new Map<string, number>();
+    for (const fact of parsed.items) {
+      if (!fact.client) continue;
+      clientCount.set(fact.client, (clientCount.get(fact.client) ?? 0) + 1);
+    }
+    const chunkClient = [...clientCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+
+    if (remainingKeywords > 0) {
+      const keywordQuota = perChunkQuota(remainingKeywords, chunks.length - i, DISTILL_MAX_KEYWORDS);
+      let takenKeywords = 0;
+      for (const kw of parsed.keywords) {
+        if (takenKeywords >= keywordQuota || keywords.length >= maxKeywordsTotal) break;
+        const key = normalizeFactText(kw.term);
+        if (!key) continue;
+        const existing = keywordSeen.get(key);
+        if (existing) {
+          keywordDuplicates++;
+          if (!existing.note && kw.note) existing.note = kw.note;
+          existing.tags = [...new Set([...existing.tags, ...kw.tags])].slice(0, 6);
+          if (!existing.client && kw.client) existing.client = kw.client;
+          continue;
+        }
+        if (!kw.client && chunkClient) kw.client = chunkClient;
+        keywordSeen.set(key, kw);
+        keywords.push(kw);
+        takenKeywords++;
       }
-      seen.add(key);
-      items.push(item);
-      taken++;
+    }
+
+    if (remainingItems > 0) {
+      const quota = perChunkQuota(remainingItems, chunks.length - i);
+      let taken = 0;
+      for (const item of parsed.items) {
+        if (taken >= quota || items.length >= maxItemsTotal) break;
+        const key = normalizeFactText(item.text);
+        if (seen.has(key)) {
+          duplicates++;
+          continue;
+        }
+        seen.add(key);
+        items.push(item);
+        taken++;
+      }
     }
   }
 
-  // 全部块都失败才返回 error；模型返回 `[]` / 非法 JSON 属于"没产出"，不是失败
+  // 全部块都失败才返回 error；模型返回空数组/空对象属于"没产出"，不是失败
   const fatalError =
     chunkCalls === 0 && failedChunks > 0
       ? `全部 ${failedChunks} 块蒸馏失败：${failures[0] ?? "未知错误"}${
@@ -418,11 +573,13 @@ async function runChunks(
       : undefined;
 
   return {
+    keywords,
     items,
     chunks: chunks.length,
     chunkCalls,
     failedChunks,
     duplicates,
+    keywordDuplicates,
     inputChars,
     outputChars,
     warnings,
@@ -438,23 +595,27 @@ export async function distill(opts: DistillOptions): Promise<DistillResult> {
   try {
     return await distillOnce(opts);
   } catch (err) {
-    return { written: [], promoted: [], empty: false, error: errorText(err) };
+    return { written: [], keywordsWritten: [], promoted: [], empty: false, error: errorText(err) };
   }
 }
 
 async function distillOnce(opts: DistillOptions): Promise<DistillResult> {
-  if (opts.messages.length === 0) return { written: [], promoted: [], empty: true };
+  if (opts.messages.length === 0) return { written: [], keywordsWritten: [], promoted: [], empty: true };
 
   const warnings: string[] = [];
   const maxItemsTotal = Math.max(
     1,
     Math.floor(opts.maxItemsTotal ?? distillMaxItemsTotal()),
   );
+  const maxKeywordsTotal = Math.max(
+    1,
+    Math.floor(opts.maxKeywordsTotal ?? distillMaxKeywordsTotal()),
+  );
   const maxChunks = Math.max(0, Math.floor(opts.maxChunks ?? distillMaxChunks()));
 
   // ── ① 切块：每块 ≤24k 字符，尽量按行/句子边界切；空块不产出 ──
   let chunks = chunkMessages(opts.messages, DISTILL_INPUT_MAX_CHARS);
-  if (chunks.length === 0) return { written: [], promoted: [], empty: true };
+  if (chunks.length === 0) return { written: [], keywordsWritten: [], promoted: [], empty: true };
   if (maxChunks > 0 && chunks.length > maxChunks) {
     const sampled = sampleChunks(chunks, maxChunks);
     warnings.push(
@@ -464,9 +625,10 @@ async function distillOnce(opts: DistillOptions): Promise<DistillResult> {
   }
 
   // ── ② 逐块蒸馏（单块失败只记 warning） ──
-  const run = await runChunks(opts, chunks, maxItemsTotal, warnings);
+  const run = await runChunks(opts, chunks, maxItemsTotal, maxKeywordsTotal, warnings);
   const base = {
     written: [] as AtomicMemory[],
+    keywordsWritten: [] as AtomicMemory[],
     promoted: [] as AtomicMemory[],
     chunks: run.chunks,
     chunkCalls: run.chunkCalls,
@@ -475,19 +637,48 @@ async function distillOnce(opts: DistillOptions): Promise<DistillResult> {
     ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
   };
   if (run.fatalError) return { ...base, empty: false, error: run.fatalError };
-  if (run.items.length === 0) return { ...base, empty: true };
+  if (run.items.length === 0 && run.keywords.length === 0) return { ...base, empty: true };
 
-  // ── ③ 写 L1（单条写失败也不影响其它条） ──
-  const written: AtomicMemory[] = [];
   const seqRange = opts.sourceSeqs[0];
+  const source = seqRange
+    ? [{ session: seqRange.session, start: seqRange.start, end: seqRange.end }]
+    : [];
+
+  // ── ③ 写 L1：先写关键词条目，再写结论条目（单条写失败也不影响其它条） ──
+  const writtenKeywords: AtomicMemory[] = [];
+  for (const kw of run.keywords) {
+    try {
+      const entry = appendL1(
+        {
+          text: kw.term,
+          kind: "keyword",
+          keywords: [kw.term],
+          ...(kw.note ? { note: kw.note } : {}),
+          tags: kw.tags,
+          promptVersion: DISTILL_PROMPT_VERSION,
+          sourceSeqs: source,
+          ...(opts.role ? { role: opts.role } : {}),
+          ...(kw.client ? { client: kw.client } : {}),
+        },
+        { approved: false, ...(opts.dir ? { dir: opts.dir } : {}) },
+      );
+      if (entry) writtenKeywords.push(entry);
+    } catch (err) {
+      warnings.push(`写关键词条目失败（这条跳过）：${errorText(err)}`);
+    }
+  }
+
+  const written: AtomicMemory[] = [];
   for (const item of run.items) {
     try {
       const entry = appendL1(
         {
           text: item.text,
+          kind: "conclusion",
+          keywords: item.keywords,
           tags: item.tags,
           promptVersion: DISTILL_PROMPT_VERSION,
-          sourceSeqs: seqRange ? [{ session: seqRange.session, start: seqRange.start, end: seqRange.end }] : [],
+          sourceSeqs: source,
           ...(opts.role ? { role: opts.role } : {}),
           ...(item.client ? { client: item.client } : {}),
         },
@@ -528,11 +719,12 @@ async function distillOnce(opts: DistillOptions): Promise<DistillResult> {
 
   const result: DistillResult = {
     written,
+    keywordsWritten: writtenKeywords,
     promoted,
     ...(l2 ? { l2 } : {}),
     ...(l2Error ? { l2Error } : {}),
     ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
-    empty: written.length === 0,
+    empty: written.length === 0 && writtenKeywords.length === 0,
     chunks: run.chunks,
     chunkCalls: run.chunkCalls,
     failedChunks: run.failedChunks,
@@ -543,6 +735,7 @@ async function distillOnce(opts: DistillOptions): Promise<DistillResult> {
   try {
     opts.emit?.("memory/distill", {
       items: written.length,
+      keywords: writtenKeywords.length,
       promoted: promoted.length,
       l2Scenes: l2?.updated.length ?? 0,
       chars: run.outputChars,
@@ -551,6 +744,7 @@ async function distillOnce(opts: DistillOptions): Promise<DistillResult> {
       chunkCalls: run.chunkCalls,
       failedChunks: run.failedChunks,
       duplicates: run.duplicates,
+      keywordDuplicates: run.keywordDuplicates,
       warnings: warnings.length,
       version: DISTILL_PROMPT_VERSION,
     });

@@ -156,6 +156,7 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
           `L3 角色画像：${st.roleL3.length > 0 ? st.roleL3.join(" / ") : "（无）"}`,
           `L2 场景记忆：${st.l2Count} 条${st.l2Retired > 0 ? `（其中冷场景 ${st.l2Retired} 条，默认不参与召回）` : ""}`,
           `L1 原子记忆：${st.l1Count} 条（正式，现行 ${st.l1Active} / 失效 ${st.l1Invalid}）/ ${st.l1Candidates} 条（待审候选）`,
+          `L1 类型：关键词 ${st.l1Keywords} 条 · 结论 ${st.l1Conclusions} 条`,
           `L1 归档：${st.l1Archived} 条（${st.l1ArchiveFiles} 个归档文件，已移出热库）`,
         ].join("\n"),
       };
@@ -176,14 +177,16 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
     promptSection: {
       order: SECTION_ORDERS.MEMORY,
       render: () =>
-        `关于记忆（L3 身份 / L2 场景 / L1 原子）：
+        `关于记忆（L3 身份 / L2 场景 / L1 关键词+结论）：
 - **L3 已经常驻在你的上下文里**（如果记忆库有的话），不需要用工具取。它回答"我是谁、我们在哪个阶段"。
 - 想不起"这件事当时怎么定的/走到哪了" → memory_recall 搜 L2 场景记忆，命中后用 memory_read 读正文。
-- 想知道某个具体事实（预算、决策人、某句话） → memory_search 搜 L1 原子记忆。
-- 记忆可疑、需要核对原文 → memory_trace 拿到 sessionId:seq，再用 session_read 回看。
+- 想知道某个具体事实（预算、决策人、某句话）或某个关键词 → memory_search 搜 L1。
+- L1 分两类：**keyword（关键词）**与 **conclusion（关键结论）**；看板按关键词把结论聚成 L2 场景。
+- 记忆可疑、需要核对原文 → memory_trace 拿到 sessionId:seq，再用 session_read 回看；L2 会先列出它的 L1 来源。
 - **默认不要去翻记忆**：只有当前任务确实缺上下文时才查。想起全部历史不是聪明，是浪费。
 - 搜不到就直说没有，不要用记忆里没有的东西编造"我们之前聊过"。
-- memory_write_l3 是**身份级**写入，必须用户明确同意才能调；普通事实用 memory_write_l1 / memory_write_l2。
+- **你有权更新 L3**（身份/长期关系/当前阶段有实质变化时用 memory_write_l3，写清 reason；不要频繁改）。
+- 普通事实用 memory_write_l1（keyword/conclusion 两类都可写）/ memory_write_l2。
 - 事实被推翻/用户要求忘记 → memory_write_l1 带 supersedes（旧条目标记失效但保留，可追溯）或 memory_forget；
   **记忆不物理删除**，旧条目检索默认不再返回。
 - L2 更新会保留历史版本（revision）；项目结束/长期不用的场景用 memory_retire_l2 转冷场景（不参与默认召回，正文仍可读）。
@@ -304,10 +307,19 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
         if (m.invalidAt || m.supersededBy) flags.push("已失效");
         return flags.length > 0 ? ` · ${flags.join(" · ")}` : "";
       };
+      const fmtKind = (m: (typeof hits)[number]): string =>
+        m.kind === "keyword" ? "[关键词]" : "[结论]";
+      const fmtKeywords = (m: (typeof hits)[number]): string =>
+        (m.keywords ?? []).length > 0 ? ` · 关键词：${(m.keywords ?? []).join(", ")}` : "";
       return {
         content:
           `找到 ${hits.length} 条原子记忆（括号里是溯源，可用 memory_trace 展开）：\n` +
-          hits.map((m) => `- ${m.id} ${m.text}（${m.client ?? "—"}${fmtFlags(m)}）`).join("\n"),
+          hits
+            .map(
+              (m) =>
+                `- ${m.id} ${fmtKind(m)} ${m.text}${m.note ? `（${m.note}）` : ""}（${m.client ?? "—"}${fmtKeywords(m)}${fmtFlags(m)}）`,
+            )
+            .join("\n"),
       };
     },
   };
@@ -373,9 +385,10 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
   const writeL1Tool: Tool = {
     name: "memory_write_l1",
     description:
-      "记一条原子事实（一句话，上限 " +
+      "记一条原子记忆（上限 " +
       L1_TEXT_MAX_CHARS +
       " 字符）。默认写进**待审候选池**，approve=true 才进正式库。" +
+      "kind=keyword 记关键词（text 就是词本身，note 写一句说明）；kind=conclusion 记关键结论/事实。" +
       "适合记：预算数字、决策人、客户明确表态、踩过的坑。" +
       "不要记流水账，也不要记能从别处推出的事。" +
       "**旧事实被推翻时**传 supersedes=[旧 id...]（需 approve=true）：新事实进正式库，旧条目标记失效但保留可追溯。",
@@ -385,9 +398,20 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
       type: "object",
       additionalProperties: false,
       properties: {
-        text: { type: "string", description: "一句话事实（原子、可独立理解）" },
+        text: { type: "string", description: "关键词本身，或一句话关键结论（原子、可独立理解）" },
+        kind: {
+          type: "string",
+          enum: ["keyword", "conclusion"],
+          description: "keyword=关键词条目；conclusion=关键结论/事实（默认）",
+        },
+        keywords: {
+          type: "array",
+          items: { type: "string" },
+          description: "这条记忆对应的关键词（结论条目建议 1-8 个；关键词条目可省略）",
+        },
+        note: { type: "string", description: "关键词条目的一句话说明（仅 kind=keyword 时有意义）" },
         role: { type: "string", description: "所属角色（sales / dev / ...）" },
-        client: { type: "string", description: "所属客户" },
+        client: { type: "string", description: "所属客户/项目/研究方向（L2 场景归组键）" },
         tags: { type: "array", items: { type: "string" }, description: "标签，便于检索" },
         approve: { type: "boolean", description: "true = 直接进正式库（默认 false 进候选池）" },
         supersedes: {
@@ -405,6 +429,9 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
       const role = roleFor(input.role);
       if ("error" in role) return { content: `错误：${role.error}`, isError: true };
       const tags = Array.isArray(input.tags) ? (input.tags as unknown[]).map((t) => String(t)) : [];
+      const keywords = Array.isArray(input.keywords) ? (input.keywords as unknown[]).map((t) => String(t)) : [];
+      const kind = input.kind === "keyword" || input.kind === "conclusion" ? input.kind : undefined;
+      const noteText = input.note ? String(input.note).trim() : undefined;
       const supersedes = Array.isArray(input.supersedes)
         ? (input.supersedes as unknown[]).map((x) => String(x).trim()).filter(Boolean)
         : [];
@@ -430,6 +457,9 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
           {
             text,
             tags,
+            ...(kind ? { kind } : {}),
+            ...(keywords.length > 0 ? { keywords } : {}),
+            ...(noteText ? { note: noteText } : {}),
             ...(role.role ? { role: role.role } : {}),
             ...(input.client ? { client: String(input.client) } : {}),
           },
@@ -457,6 +487,9 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
         {
           text,
           tags,
+          ...(kind ? { kind } : {}),
+          ...(keywords.length > 0 ? { keywords } : {}),
+          ...(noteText ? { note: noteText } : {}),
           ...(role.role ? { role: role.role } : {}),
           ...(input.client ? { client: String(input.client) } : {}),
         },
@@ -767,8 +800,9 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
         client: { type: "string", description: "客户名（同时会用于文件名，不能含路径分隔符）" },
         title: { type: "string", description: "这篇的标题（一句话说清是什么事）" },
         summary: { type: "string", description: "摘要（用于检索命中，1~2 句）" },
-        content: { type: "string", description: "正文（Markdown，建议 500~3000 字）" },
+        content: { type: "string", description: "正文（Markdown，建议 500~3000 字；按关键词组织结论）" },
         tags: { type: "array", items: { type: "string" }, description: "标签" },
+        keywords: { type: "array", items: { type: "string" }, description: "场景关键词（3-12 个，用于按维度召回）" },
       },
       required: ["client", "title", "summary", "content"],
     },
@@ -792,6 +826,7 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
             summary: summary || title,
             content,
             tags: Array.isArray(input.tags) ? (input.tags as unknown[]).map((t) => String(t)) : [],
+            keywords: Array.isArray(input.keywords) ? (input.keywords as unknown[]).map((t) => String(t)) : [],
           },
           dir,
         );
@@ -804,12 +839,13 @@ export function createMemoryTools(options: MemoryToolsOptions = {}): Tool[] {
     },
   };
 
-  // ─────────────────────── memory_write_l3：身份画像（须用户批准） ───────────────────────
+  // ─────────────────────── memory_write_l3：身份画像（leader 可直接更新） ───────────────────────
 
   const writeL3Tool: Tool = {
     name: "memory_write_l3",
     description:
-      "写 L3 身份画像（团队级，或某个角色级）。**这是身份级写入：必须先征得用户明确同意**。" +
+      "写 L3 身份画像（团队级，或某个角色级）。**leader（甲维斯）有权直接更新**：" +
+      "只在身份、长期关系、当前阶段有实质变化时改，写清 reason；不要每轮都改。" +
       "上限 " +
       L3_MAX_CHARS +
       " 字符，超长会拒绝而不是截断。" +

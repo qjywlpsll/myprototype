@@ -44,6 +44,7 @@ import { createAskUserTool } from "./tools/ask-user.ts";
 import { createWebFetchTool, createWebSearchTool } from "./tools/web.ts";
 import { createSkillTool } from "./tools/skill.ts";
 import { createMemoryTools } from "./tools/memory.ts";
+import { createCraftTools } from "./tools/craft.ts";
 import { buildL3Block, MEMORY_DIR } from "./core/memory.ts";
 import { distill } from "./core/memory-distill.ts";
 import type { Message } from "./domain/index.ts";
@@ -358,6 +359,9 @@ async function main(): Promise<void> {
     if (cfg.memory) {
       for (const tool of createMemoryTools({ dir: memoryDir })) reg.add(tool);
     }
+    if (cfg.craft) {
+      for (const tool of createCraftTools({ dir: memoryDir })) reg.add(tool);
+    }
     /**
      * 联网工具：**必须放在 baseTools 里，不能只加给根 agent。**
      *
@@ -527,6 +531,7 @@ async function main(): Promise<void> {
     retryPolicy: { maxRetries: cfg.llmMaxRetries, baseDelayMs: cfg.llmRetryBaseDelayMs, maxDelayMs: cfg.llmRetryMaxDelayMs },
     runtimeContext: cfg.runtimeContext,
     planModeStrict: cfg.planModeStrict,
+    leadCoordinator: cfg.leadCoordinator,
     sandbox: {
       mode: cfg.sandboxMode,
       workspaceRoot: cfg.cwd,
@@ -569,7 +574,12 @@ async function main(): Promise<void> {
         maxMembers: cfg.staff.maxMembers,
         reportMaxChars: cfg.staff.reportMaxChars,
         ...(taskStore ? { taskStore } : {}),
-        deliverToLeader: (text, source) => {
+        deliverToLeader: (text, source, targetSessionId) => {
+          // CLI 是单进程单 leader：员工 reportTo 指向别的会话时无法跨会话投递，
+          // 但仍然投给当前 leader（至少不丢），并在终端说明。
+          if (targetSessionId && targetSessionId !== session.id) {
+            stdout.write(dim(`\n[员工汇报的目标会话 ${targetSessionId} 不是当前会话；CLI 单进程，已投给当前 leader]\n`));
+          }
           // leader 正在跑：入队，下一个 preStep 领取（不打断当前轮）。
           // 空闲：`deliver()` 会就地开一轮 —— 这是 loop 支持的路径，且它自己会判断 `running`，
           // 不会和 REPL 的 `run()` 并发写同一条会话（并发时它只入队）。

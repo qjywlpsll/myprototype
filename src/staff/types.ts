@@ -35,6 +35,13 @@ export interface Employee {
   currentTaskId?: string;
   /** 入职时 leader 给的说明/第一件事 */
   brief?: string;
+  /**
+   * 汇报对象（leader 会话 id）。
+   * - 缺省 / "active"：跟随当前活动主会话（新开会话会自动跟过去）；
+   * - 具体 session id：固定投递到该会话；不是当前会话时先持久排队，等该会话下一轮注入。
+   * 只允许指向非员工会话（防止员工互相汇报成环）。
+   */
+  reportTo?: string;
   createdAt: string;
   lastActiveAt: string;
 }

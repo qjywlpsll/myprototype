@@ -69,7 +69,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): Tool[] {
 - rrule 两行示例：\`DTSTART:20261129T220000Z\` + \`RRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0\`；只支持 DAILY/WEEKLY（含 INTERVAL/COUNT/UNTIL），其它字段会被明确拒绝。
 - 到期会把 prompt 作为**普通用户消息**投递到目标会话（不是邮件/推送）；任务持久化在宿主，重启后仍在。
 - target 怎么选：
-  - \`this_session\`（默认）：追加到**用户最后一次人工使用的会话**（发消息/切会话都会记到 sessions/last-active-session.json，宿主重启后也能找回）；没有可找回的会话才新开一轮。适合"空档自检/巡检"这类要写回用户对话的任务。
+  - \`this_session\`（默认）：追加到**用户最后一次人工使用的会话**（发消息/切会话都会记到 sessions/last-active-session.json，宿主重启后也能找回）；没有可找回的会话才新开一轮。适合"定时提醒/巡检"这类要写回用户对话的任务。
   - \`new\`：另开一条独立会话；配合 session_key 固定复用同一条（否则每次新开一条，侧栏会被刷满）。适合静默后台任务。
 - require_idle=true 表示"用户不在才跑"：宿主看的是**跨进程**的最后人工活动（CLI 里发消息、Web 页面在场心跳都算），不是只算本进程；用户开着页面/另一个入口在干活时会跳过，且不推进 nextAt。
 - session_key 只对 target=new 有意义；target=this_session 不需要它。

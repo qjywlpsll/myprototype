@@ -32,31 +32,33 @@ import {
 /** 与 memory.ts 的 CLIENT_RE 保持一致（这里再校验一次，防止模型给路径穿越串）。 */
 const CLIENT_RE = /^[A-Za-z0-9\u4e00-\u9fa5][A-Za-z0-9\u4e00-\u9fa5_-]{0,63}$/;
 
-export const L2_SYNTH_PROMPT_VERSION = "l2-synth-v1";
+export const L2_SYNTH_PROMPT_VERSION = "l2-synth-v2";
 
-export const L2_SYNTH_INSTRUCTION = `你是一个场景记忆合成器。把同一场景（客户/项目/研究方向）的原子事实，进一步压缩成一篇**场景级**记忆，供以后快速回忆"这件事做到哪了、结果怎么样、关键链路是什么"。
+export const L2_SYNTH_INSTRUCTION = `你是一个场景记忆合成器。把同一场景（客户/项目/研究方向）的**关键词条目**与**关键结论**，合成一篇场景级记忆，供以后快速回忆"这件事是什么、关键维度有哪些、结论是什么、做到哪了"。
 
 你会收到：
 - 场景名（client）
 - 已有的场景记忆（可能为空）
-- 新的事实列表（每条一句话）
+- 关键词（按出现次数排序，每个词可能带一句说明）
+- 结论列表（每条一句话，可能带关键词/标签）
 
 输出严格 JSON（不要 markdown 代码块、不要解释）：
-{"title":"标题（<=40字）","summary":"一句话摘要（<=200字）","content":"Markdown 正文"}
+{"title":"标题（<=40字）","summary":"一句话摘要（<=200字）","keywords":["关键词1","关键词2"],"content":"Markdown 正文"}
 
 content 必须包含以下小节，顺序固定；没有信息的小节写 "(none)"，不要省略：
 ## 场景与目标
-## 做过什么（开发/调研/交付/推进）
-## 最后结果
-## 最重要的链路 / 关键结论
+## 关键词脉络
+## 关键结论
+## 做过什么 / 最后结果
 ## 下一步
 
 规则：
-1. 只使用给定事实和已有场景，**不要编造**；事实里没有的数字、路径、结论一个字都不加。
-2. 合并已有场景时：保留仍成立的内容，更新过时的结果，新事实并进对应小节；不要照抄重复。
-3. 只保留场景级信息：做过什么、结果、关键链路/结论、下一步。原子细节和过程不要堆进来。
-4. 保留关键数字、文件路径、决策和明确结论。
-5. 全文（content）不超过 3000 字。`;
+1. 只使用给定关键词和结论，**不要编造**；没有的数字、路径、结论一个字都不加。
+2. **按关键词组织内容**：在「关键词脉络」里，每个关键词单独一行，后面跟 1-3 条与它相关的结论；不要写成"五六个关键事件"的年表。
+3. 「关键结论」只放跨关键词、最重要且仍然成立的结论；保留关键数字、文件路径、决策和明确结论。
+4. 合并已有场景时：保留仍成立的内容，更新过时的结果，新结论并进对应关键词；不要照抄重复。
+5. keywords 输出 3-12 个最重要的关键词，优先用输入里出现次数高的。
+6. 全文（content）不超过 3000 字。`;
 
 export interface SynthesizeInput {
   role: string;
@@ -68,6 +70,7 @@ export interface SynthesizeInput {
 export interface SceneSynthesis {
   title: string;
   summary: string;
+  keywords: string[];
   content: string;
 }
 
@@ -88,6 +91,8 @@ export interface L2Update {
   client: string;
   title: string;
   facts: number;
+  /** 本场景累计的关键词数（方便看板/事件观测） */
+  keywords?: number;
   promoted: number;
   absorbed: number;
 }
@@ -117,17 +122,57 @@ function parseSynthesis(raw: string): SceneSynthesis | undefined {
   const title = typeof rec.title === "string" ? rec.title.trim() : "";
   const summary = typeof rec.summary === "string" ? rec.summary.trim() : "";
   const content = typeof rec.content === "string" ? rec.content.trim() : "";
+  const keywords = Array.isArray(rec.keywords)
+    ? rec.keywords.map((k) => String(k).trim()).filter(Boolean).slice(0, 12)
+    : [];
   if (!title || !summary || !content) return undefined;
-  return { title: title.slice(0, 80), summary, content };
+  return { title: title.slice(0, 80), summary, keywords, content };
 }
 
-function renderFacts(facts: readonly AtomicMemory[]): string {
-  return facts
+/** 关键词条目按词频汇总；结论条目带自己的关键词与标签。 */
+function renderInputFacts(facts: readonly AtomicMemory[]): string {
+  const keywordCount = new Map<string, { note?: string; count: number }>();
+  const conclusions: AtomicMemory[] = [];
+  for (const m of facts) {
+    if (m.kind === "keyword") {
+      const term = m.text.trim();
+      if (!term) continue;
+      const key = term.toLowerCase();
+      const current = keywordCount.get(key);
+      if (current) current.count += 1;
+      else keywordCount.set(key, { count: 1, ...(m.note ? { note: m.note } : {}) });
+      continue;
+    }
+    conclusions.push(m);
+    // 结论自带的关键词也并入词频（让只在结论里出现、没有独立关键词条目的词也能进入维度）
+    for (const kw of m.keywords ?? []) {
+      const term = kw.trim();
+      if (!term) continue;
+      const key = term.toLowerCase();
+      const current = keywordCount.get(key);
+      if (current) current.count += 1;
+      else keywordCount.set(key, { count: 1 });
+    }
+  }
+  const keywords = [...keywordCount.entries()]
+    .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+    .slice(0, 24)
+    .map(([term, meta]) => `- ${term}${meta.note ? `：${meta.note}` : ""}（${meta.count}）`)
+    .join("\n");
+  const renderedConclusions = conclusions
     .map((m) => {
       const tags = m.tags.length > 0 ? ` [${m.tags.join(", ")}]` : "";
-      return `- ${m.text}${tags}`;
+      const kws = (m.keywords ?? []).length > 0 ? `（关键词：${m.keywords!.join(", ")}）` : "";
+      return `- ${m.text}${kws}${tags}`;
     })
     .join("\n");
+  return [
+    `关键词（按出现次数排序）：`,
+    keywords || "（none）",
+    "",
+    `结论（${conclusions.length} 条）：`,
+    renderedConclusions || "（none）",
+  ].join("\n");
 }
 
 /** 调一次模型合成场景；失败返回 undefined（调用方跳过，不写半篇 L2）。 */
@@ -145,8 +190,8 @@ async function synthesize(
     "",
     existingBlock,
     "",
-    `新事实（${input.facts.length} 条）：`,
-    renderFacts(input.facts),
+    `本批关键词与结论（共 ${input.facts.length} 条 L1）：`,
+    renderInputFacts(input.facts),
   ].join("\n");
   let raw: string;
   try {
@@ -204,10 +249,18 @@ export async function mergeL1ToL2(opts: MergeL1Options): Promise<MergeL1Result> 
   for (const m of candidates) add(m);
 
   const groups = [...byClient.entries()]
-    .map(([client, factsMap]) => ({ client, facts: [...factsMap.values()] }))
+    .map(([client, factsMap]) => {
+      const facts = [...factsMap.values()];
+      return {
+        client,
+        facts,
+        keywords: facts.filter((m) => m.kind === "keyword"),
+        conclusions: facts.filter((m) => m.kind !== "keyword"),
+      };
+    })
     .sort((a, b) => b.facts.length - a.facts.length);
 
-  for (const { client, facts } of groups) {
+  for (const { client, facts, keywords: keywordFacts, conclusions } of groups) {
     if (result.updated.length >= maxScenes) break;
     let existing: string | undefined;
     try {
@@ -222,6 +275,11 @@ export async function mergeL1ToL2(opts: MergeL1Options): Promise<MergeL1Result> 
       result.skipped.push({ client, facts: facts.length, reason: `不足 ${need} 条` });
       continue;
     }
+    // 只有关键词没有结论 = 还形成不了场景；等后续结论进来再合成（避免薄场景）
+    if (conclusions.length === 0) {
+      result.skipped.push({ client, facts: facts.length, reason: "只有关键词、缺结论，暂不合成场景" });
+      continue;
+    }
 
     const synthesis = await synthesize({ role, client, facts, ...(existing ? { existing } : {}) }, opts.llm, opts.model);
     if (!synthesis) {
@@ -230,6 +288,17 @@ export async function mergeL1ToL2(opts: MergeL1Options): Promise<MergeL1Result> 
     }
 
     const tags = [...new Set(facts.flatMap((m) => m.tags))].slice(0, 12);
+    // 场景关键词：优先用模型输出；模型没给时，按关键词条目 + 结论自带关键词的词频回落。
+    const keywordStats = new Map<string, number>();
+    for (const m of keywordFacts) keywordStats.set(m.text, (keywordStats.get(m.text) ?? 0) + 1);
+    for (const m of conclusions) {
+      for (const kw of m.keywords ?? []) keywordStats.set(kw, (keywordStats.get(kw) ?? 0) + 1);
+    }
+    const derivedKeywords = [...keywordStats.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 12)
+      .map(([kw]) => kw);
+    const sceneKeywords = synthesis.keywords.length > 0 ? synthesis.keywords.slice(0, 12) : derivedKeywords;
     const sourceSeqs: SourceRef[] = [];
     const seenSource = new Set<string>();
     for (const m of facts) {
@@ -271,6 +340,7 @@ export async function mergeL1ToL2(opts: MergeL1Options): Promise<MergeL1Result> 
           summary: synthesis.summary,
           content: synthesis.content,
           tags,
+          keywords: sceneKeywords,
           sourceSeqs: sourceSeqs.slice(0, 20),
           sourceL1Ids,
           promptVersion: L2_SYNTH_PROMPT_VERSION,
@@ -289,6 +359,7 @@ export async function mergeL1ToL2(opts: MergeL1Options): Promise<MergeL1Result> 
       client,
       title: synthesis.title,
       facts: facts.length,
+      keywords: sceneKeywords.length,
       promoted: promoted.promoted.length,
       absorbed,
     };

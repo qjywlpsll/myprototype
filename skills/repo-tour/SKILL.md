@@ -33,12 +33,15 @@ domain（纯类型，零依赖）
 - **日志 / 投影**：`src/core/session.ts`（事件只追加；surface 是 `number[]`）；
   分段与冷归档在 `src/core/session-storage.ts`
 - **记忆**：`src/core/memory.ts`（L1/L2/L3 存储）+ `memory-distill.ts`（压缩时蒸馏）
-  + `src/tools/memory.ts`（模型侧工具面）
-- **员工**：`src/staff/`（`runtime.ts` 注册表与生命周期、`assemble.ts` 员工会话装配、`tools.ts` leader 工具）
+  + `src/tools/memory.ts`（模型侧工具面）；技能沉淀在 `src/core/craft.ts` + `src/tools/craft.ts`
+  （落 `memory/craft.jsonl`，按需检索、不常驻上下文）
+- **员工**：`src/staff/`（`runtime.ts` 注册表与生命周期、`assemble.ts` 员工会话装配、
+  `tools.ts` leader 工具、`reports.ts` 员工汇报持久队列 `sessions/staff/reports/`）
 - **任务板**：`src/team/`（`task-store.ts` 状态机、`dispatcher.ts` 派发器、`task-tools.ts` 工具）
 - **触发层**：`src/triggers/`（`service.ts` inbox/watch + webhook + 定时器）
 - **工具边界**：`src/tools/index.ts` 的 `ToolRegistry.execute()`（**唯一执行口**）
-- **Web**：`src/server/index.ts`（只消费事件流，不改循环；页面在 `src/server/public/`）
+- **Web**：`src/server/index.ts`（只消费事件流，不改循环；页面在 `src/server/public/`）；
+  记忆看板接口在 `src/server/memory-api.ts`
 
 ## 3. 改造时最容易踩的
 
