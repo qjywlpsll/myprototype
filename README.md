@@ -5,7 +5,9 @@
 
 面向"要把这个 harness 跑起来、跑完关掉、知道它管不到什么"的人。
 
-> 已实测环境：**Windows 11 · Node v26.13.1**。融合 DSH 与 Claude Code 的思路，重点解决**记忆锚点与长任务连续性**：事件日志是唯一真源，长期记忆分 L1/L2/L3 三层，员工 / 任务板 / 触发层让"一件事可以持续很久"。适合以此为骨架扩展任意形态的 agent。Linux/macOS 可接真实沙箱；Windows 没有物理沙箱（见 §4.4）。
+（2026年12月12日暂停更新，系统级架构需要从新设计，这块个人有一些环节没有想明白，目前为学习状态，后续准备修改整体架构，增加多个功能模块，同时rag混排系统，关键词语义检索选型要设计接入，记忆系统依然要优化，我发现不能做到完美，能做的只有取舍）
+
+> 已实测环境：**Windows 11 · Node v26.13.1**。融合 DSH 与 Claude Code 的思路，重点解决**记忆锚点与长会话、任务连续性**：事件日志是唯一真源，长期记忆分 L1/L2/L3 三层，员工 / 任务板 / 触发层让"一件事可以持续很久"。适合以此为骨架扩展任意形态的 agent。Linux/macOS 可接真实沙箱；Windows 没有物理沙箱（见 §4.4）。
 
 ## 最新更新（2026-12-09 / 12-10）
 
@@ -19,6 +21,7 @@
 - **员工记忆看板**：看板作用域可切到员工，L3 / L2 / L1 与汇报对象一起可见 / 可改。
 
 ---
+
 ## 一、第一次跑起来（5 行）
 
 ```powershell
@@ -45,18 +48,18 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 ## 二、启动命令
 
-| 场景         | 命令                                                          | 说明                                                              |
-| ------------ | ------------------------------------------------------------- | ----------------------------------------------------------------- |
-| 一次性       | `node src/main.ts -p "任务"` 或 `node src/main.ts "任务"` | 跑完自动退出，退出码 0                                            |
-| 交互 REPL    | `node src/main.ts`                                          | 提示符下输入任务；`/help` 看命令                                |
-| Web UI       | `node src/server/index.ts`                                  | 固定绑 `127.0.0.1`，端口 `PORT` 环境变量，默认 **7317** |
-| 换端口       | `$env:PORT=7399; node src/server/index.ts`                  | 7317 被占时用                                                     |
-| 只读/全放行  | `--policy readonly` / `--policy allow -y`                 | 见 §4.2 的模式轴                                                 |
+| 场景         | 命令                                                          | 说明                                                                       |
+| ------------ | ------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| 一次性       | `node src/main.ts -p "任务"` 或 `node src/main.ts "任务"` | 跑完自动退出，退出码 0                                                     |
+| 交互 REPL    | `node src/main.ts`                                          | 提示符下输入任务；`/help` 看命令                                         |
+| Web UI       | `node src/server/index.ts`                                  | 固定绑 `127.0.0.1`，端口 `PORT` 环境变量，默认 **7317**          |
+| 换端口       | `$env:PORT=7399; node src/server/index.ts`                  | 7317 被占时用                                                              |
+| 只读/全放行  | `--policy readonly` / `--policy allow -y`                 | 见 §4.2 的模式轴                                                          |
 | 完全信任     | `--policy trust`                                            | **不审批、无路径围栏、沙箱放开**，本机任意路径可读写删改（见 §4.2） |
-| 换个工作目录 | `--cwd D:\some\where`                                       | ⚠️ 它会把运行时数据目录切过去并**保留**（等于替你 `cd`）      |
-| 继续旧会话   | `--resume s_xxxx`                                           | 只恢复历史，不恢复运行态（见 §4.3）                              |
-| 列会话       | `node src/main.ts --list`                                   | 默认只列顶层会话（员工会话隐藏）                                  |
-| 列全部会话   | `node src/main.ts --list --all`                             | 连子代理会话一起列（员工会话仍隐藏，用 `/staff` 看）              |
+| 换个工作目录 | `--cwd D:\some\where`                                       | ⚠️ 它会把运行时数据目录切过去并**保留**（等于替你 `cd`）         |
+| 继续旧会话   | `--resume s_xxxx`                                           | 只恢复历史，不恢复运行态（见 §4.3）                                       |
+| 列会话       | `node src/main.ts --list`                                   | 默认只列顶层会话（员工会话隐藏）                                           |
+| 列全部会话   | `node src/main.ts --list --all`                             | 连子代理会话一起列（员工会话仍隐藏，用 `/staff` 看）                     |
 
 `package.json` 的别名：`start` · `web` · `readonly` · `sessions` · `dev`。
 
@@ -65,7 +68,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | 参数                                     | 作用                                                                        |
 | ---------------------------------------- | --------------------------------------------------------------------------- |
 | `-p, --prompt <text>`                  | 一次性执行                                                                  |
-| `--policy <name>`                      | `readonly` / `ask`（默认） / `allow` / `trust`                          |
+| `--policy <name>`                      | `readonly` / `ask`（默认） / `allow` / `trust`                      |
 | `--sandbox <mode>`                     | `read-only` / `workspace-write` / `danger-full-access`（覆盖 config） |
 | `-y, --yes`                            | 自动批准所有审批（无人值守）                                                |
 | `-q, --quiet`                          | 不打印工具输出                                                              |
@@ -73,7 +76,7 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 | `--cwd <dir>` / `-m, --model <name>` | 工作目录 / 覆盖模型                                                         |
 | `--image <path>`                       | 附图片（可重复；png/jpg/gif/webp）                                          |
 | `--no-shell` / `--no-ask`            | 不注册 `run_shell` / 不注册 `ask_user`                                  |
-| `--list` / `--all` / `--resume`        | 列会话（顶层 / 含子代理） / 继续会话                                       |
+| `--list` / `--all` / `--resume`    | 列会话（顶层 / 含子代理） / 继续会话                                        |
 
 ### 启动时它到底做了什么（影响"为什么启动慢/为什么没工具"）
 
@@ -96,16 +99,16 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 关键接口（全部同源，零依赖 `node:http` + SSE）：
 
-| 类别 | 接口 |
-| --- | --- |
-| 页面 / 事件 | `GET /` · `GET /api/events`（SSE，`?since=N`） · `GET /api/state` |
-| 运行 | `POST /api/run` · `/api/queue`（运行中排队） · `/api/steer`（运行中补充） · `/api/stop` |
-| 审批 / 提问 | `POST /api/approve` · `POST /api/answer` |
-| 上下文 | `POST /api/compact`（手动压缩） · `POST /api/activity`（人在页面上的心跳） |
-| 记忆 | `GET /api/memory/state` `/l2` `/l1` `/trace` `/craft` · `POST /api/memory/l3` · `POST /api/memory/craft` |
-| 会话 | `GET /api/sessions` · `GET /api/sessions/history` · `POST /api/sessions/new|select|rename|archive|chapter` · `DELETE /api/sessions` |
-| 员工 / 任务 / 触发 | `GET /api/staff` · `GET /api/tasks` · `GET /api/triggers` · `POST /api/hooks/task`（webhook，需 token） |
-| 计划 | `POST /api/plan` |
+| 类别               | 接口                                                                                                                     |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| 页面 / 事件        | `GET /` · `GET /api/events`（SSE，`?since=N`） · `GET /api/state`                                              |
+| 运行               | `POST /api/run` · `/api/queue`（运行中排队） · `/api/steer`（运行中补充） · `/api/stop`                       |
+| 审批 / 提问        | `POST /api/approve` · `POST /api/answer`                                                                            |
+| 上下文             | `POST /api/compact`（手动压缩） · `POST /api/activity`（人在页面上的心跳）                                          |
+| 记忆               | `GET /api/memory/state` `/l2` `/l1` `/trace` `/craft` · `POST /api/memory/l3` · `POST /api/memory/craft` |
+| 会话               | `GET /api/sessions` · `GET /api/sessions/history` · `POST /api/sessions/{new,select,rename,archive,chapter}` · `DELETE /api/sessions` |
+| 员工 / 任务 / 触发 | `GET /api/staff` · `GET /api/tasks` · `GET /api/triggers` · `POST /api/hooks/task`（webhook，需 token）       |
+| 计划               | `POST /api/plan`                                                                                                       |
 
 > 会话切换 / 新建 / 删除在**运行中一律 409**：中途换会话历史会缺半截，运行结束再切。
 
@@ -113,15 +116,15 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 ## 三、关闭命令
 
-| 想做什么                     | 怎么做                                                 | 实际发生什么                                                      |
-| ---------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------- |
-| 一次性任务跑完               | 不用管                                                 | 进程自己退出                                                      |
-| **停当前这一轮**       | 运行中按 **Ctrl+C**                              | 取消当前轮（在**步与步之间**生效），不是杀进程              |
-| 退出 REPL                    | `/exit`（`/quit` 同义），或 EOF                    | 收尾 MCP 子进程后退出                                             |
+| 想做什么                     | 怎么做                                                 | 实际发生什么                                                                    |
+| ---------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| 一次性任务跑完               | 不用管                                                 | 进程自己退出                                                                    |
+| **停当前这一轮**       | 运行中按 **Ctrl+C**                              | 取消当前轮（在**步与步之间**生效），不是杀进程                            |
+| 退出 REPL                    | `/exit`（`/quit` 同义），或 EOF                    | 收尾 MCP 子进程后退出                                                           |
 | 关 Web 服务                  | 前台 **Ctrl+C**                                  | 触发 SIGINT/SIGTERM → 停派发器/触发层 → 关 MCP、shell、job、LSP → `exit 0` |
-| 关后台起的 Web               | `taskkill /PID <pid> /T /F`                          | `/T` 连子进程一起杀                                             |
-| 找是谁占着端口               | `Get-NetTCPConnection -LocalPort 7317 -State Listen` | 看 `OwningProcess`，再 `Get-Process -Id <pid>`                |
-| **只停运行，不停服务** | `POST /api/stop`                                     | 页面上的"停止"就是它                                              |
+| 关后台起的 Web               | `taskkill /PID <pid> /T /F`                          | `/T` 连子进程一起杀                                                           |
+| 找是谁占着端口               | `Get-NetTCPConnection -LocalPort 7317 -State Listen` | 看 `OwningProcess`，再 `Get-Process -Id <pid>`                              |
+| **只停运行，不停服务** | `POST /api/stop`                                     | 页面上的"停止"就是它                                                            |
 
 **残留检查**：MCP / LSP / 持久 shell / 员工会话都是子进程或后台循环。正常 Ctrl+C 会收尾；被 `taskkill` 硬杀的，去任务管理器确认没有孤儿 `node.exe`。
 
@@ -131,29 +134,29 @@ node src/server/index.ts                         # Web → http://127.0.0.1:7317
 
 ### 4.1 它有什么工具
 
-| 类别 | 工具                                                                                                   | 关键限制                                                                                                                                                                                          |
-| ---- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 文件 | `read_file` `write_file` `edit_file` `multi_edit` `glob` `grep` `list_dir`               | 受 policy 路径围栏约束（`trust` 下无围栏、可碰本机任意路径）；`edit_file` 要求 `old_string` 唯一；`multi_edit` 一次多处且原子（任一处对不上则整体不写）；`glob` 按文件名/路径找文件；`grep` 支持 ignore_case / files_with_matches / count |
-| 命令 | `run_shell`                                                                                          | 持久会话（cd/变量活过调用）；**heredoc 会吞哨兵 → 超时**；超时即杀                                                                                                                         |
-| 后台 | `job_list` `job_output` `job_kill`                                                               | 独立进程，**不共享**持久 shell 的 cd/变量；日志落 `shell-output/`                                                                                                                         |
-| 联网 | `web_search` `web_fetch`                                                                           | 走 DeepSeek API；**服务端在 ~20,480 字符处就截断**（比我们的 30k 上限更小）                                                                                                                 |
-| 语义 | `lsp`（诊断 + 4 个导航）                                                                             | 只有 `extensions` 配了的语言；TS 需要工作区里有 **TS 5.x**                                                                                                                                |
-| 问人 | `ask_user`                                                                                           | 真的停下来等；CLI 每题只读一行；Web 是卡片                                                                                                                                                        |
-| 状态 | `todo_write` · `get_goal`/`create_goal`/`update_goal` · `exit_plan_mode` · `schedule_*` | goal 自动续行单次运行最多 8 轮；`schedule_*` 只有 Web 宿主注册                                                                                                                                     |
-| 知识 | `skill` · `craft_search` / `craft_read` / `craft_write`（技能沉淀） · `anchor` / `retract_anchor` | 技能只有一行目录进提示词，正文按需加载；craft 记命令 / 路径 / 环境事实，按需检索、不常驻上下文 |
-| 历史 | `session_list` `session_search` `session_read`                                                   | 原始检索（日志原文），**不是**长期记忆；记忆走下面的 `memory_*`                                                                                                                              |
-| 记忆 | `memory_status` `memory_recall` `memory_read` `memory_search` `memory_trace` `memory_write_l1` `memory_write_l2` `memory_write_l3` `memory_promote` `memory_forget` `memory_archive` `memory_gc` `memory_retire_l2` | 分层长期记忆，见 §4.6；L3 写入需用户同意                                                                                                                                    |
-| 编排 | `subagent` / `subagent_fork` / `workflow` · `send_message` / `interrupt_agent`              | 子代理跑自己的 loop；`tools` 可再收窄工具面；报告转交前**审核**（`subagentReview`，默认开），超长报告落盘 `sessions/subagent-output/`；`workflow` 跑在 `node --permission` 子进程 |
-| 员工 | `staff_hire` `staff_list` `staff_message` `staff_status` `staff_retire` `staff_rebind`（leader 侧，默认关闭）· `staff_report`（员工 → leader） | 长期成员：独立会话 / 日志 / 记忆；空闲零成本；**只有员工决定汇报时**才给 leader 发消息（见 §4.5） |
-| 任务板 | leader：`task_create` `task_list` `task_get` `task_verify` `task_cancel` · 员工：`task_ack` `task_fail` `task_progress` `task_list` `task_get` | 派发器自动投递；任务必带验收标准；可指定 assignee / 依赖 / 写域 / token 预算（见 §4.5） |
-| 触发 | `trigger_list` · `trigger_timer_create` `trigger_timer_list` `trigger_timer_cancel` | 只产任务、不直接调模型；需要 `staff.enabled` + `triggers.enabled`（见 §4.5） |
-| 外部 | `mcp__<server>__<tool>`                                                                              | 只有 **stdio**；只有 tools（prompts/resources 没做）                                                                                                                                        |
+| 类别   | 工具                                                                                                                                                                                                                                          | 关键限制                                                                                                                                                                                                                                              |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 文件   | `read_file` `write_file` `edit_file` `multi_edit` `glob` `grep` `list_dir`                                                                                                                                                      | 受 policy 路径围栏约束（`trust` 下无围栏、可碰本机任意路径）；`edit_file` 要求 `old_string` 唯一；`multi_edit` 一次多处且原子（任一处对不上则整体不写）；`glob` 按文件名/路径找文件；`grep` 支持 ignore_case / files_with_matches / count |
+| 命令   | `run_shell`                                                                                                                                                                                                                                 | 持久会话（cd/变量活过调用）；**heredoc 会吞哨兵 → 超时**；超时即杀                                                                                                                                                                             |
+| 后台   | `job_list` `job_output` `job_kill`                                                                                                                                                                                                      | 独立进程，**不共享**持久 shell 的 cd/变量；日志落 `shell-output/`                                                                                                                                                                             |
+| 联网   | `web_search` `web_fetch`                                                                                                                                                                                                                  | 走 DeepSeek API；**服务端在 ~20,480 字符处就截断**（比我们的 30k 上限更小）                                                                                                                                                                     |
+| 语义   | `lsp`（诊断 + 4 个导航）                                                                                                                                                                                                                    | 只有 `extensions` 配了的语言；TS 需要工作区里有 **TS 5.x**                                                                                                                                                                                    |
+| 问人   | `ask_user`                                                                                                                                                                                                                                  | 真的停下来等；CLI 每题只读一行；Web 是卡片                                                                                                                                                                                                            |
+| 状态   | `todo_write` · `get_goal`/`create_goal`/`update_goal` · `exit_plan_mode` · `schedule_*`                                                                                                                                        | goal 自动续行单次运行最多 8 轮；`schedule_*` 只有 Web 宿主注册                                                                                                                                                                                      |
+| 知识   | `skill` · `craft_search` / `craft_read` / `craft_write`（技能沉淀） · `anchor` / `retract_anchor`                                                                                                                               | 技能只有一行目录进提示词，正文按需加载；craft 记命令 / 路径 / 环境事实，按需检索、不常驻上下文                                                                                                                                                        |
+| 历史   | `session_list` `session_search` `session_read`                                                                                                                                                                                          | 原始检索（日志原文），**不是**长期记忆；记忆走下面的 `memory_*`                                                                                                                                                                               |
+| 记忆   | `memory_status` `memory_recall` `memory_read` `memory_search` `memory_trace` `memory_write_l1` `memory_write_l2` `memory_write_l3` `memory_promote` `memory_forget` `memory_archive` `memory_gc` `memory_retire_l2` | 分层长期记忆，见 §4.6；L3 只在实质变化时写（reason），超 1200 字拒绝                                                                                                                                                                                                             |
+| 编排   | `subagent` / `subagent_fork` / `workflow` · `send_message` / `interrupt_agent`                                                                                                                                                     | 子代理跑自己的 loop；`tools` 可再收窄工具面；报告转交前**审核**（`subagentReview`，默认开），超长报告落盘 `sessions/subagent-output/`；`workflow` 跑在 `node --permission` 子进程                                                     |
+| 员工   | `staff_hire` `staff_list` `staff_message` `staff_status` `staff_retire` `staff_rebind`（leader 侧，默认关闭）· `staff_report`（员工 → leader）                                                                                | 长期成员：独立会话 / 日志 / 记忆；空闲零成本；**只有员工决定汇报时**才给 leader 发消息（见 §4.5）                                                                                                                                              |
+| 任务板 | leader：`task_create` `task_list` `task_get` `task_verify` `task_cancel` · 员工：`task_ack` `task_fail` `task_progress` `task_list` `task_get`                                                                           | 派发器自动投递；任务必带验收标准；可指定 assignee / 依赖 / 写域 / token 预算（见 §4.5）                                                                                                                                                              |
+| 触发   | `trigger_list` · `trigger_timer_create` `trigger_timer_list` `trigger_timer_cancel`                                                                                                                                                  | 只产任务、不直接调模型；需要 `staff.enabled` + `triggers.enabled`（见 §4.5）                                                                                                                                                                     |
+| 外部   | `mcp__<server>__<tool>`                                                                                                                                                                                                                     | 只有 **stdio**；只有 tools（prompts/resources 没做）                                                                                                                                                                                            |
 
 ### 4.2 两组模式轴（最容易搞混）
 
-| 轴                | 取值                                                                            | 管什么                                                 | 默认                                   |
-| ----------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------- |
-| **policy**  | `readonly` / `ask` / `allow` / `trust`                                   | 工具**能不能做**（按 risk：read/write/exec/net） | `ask`                                |
+| 轴                | 取值                                                                            | 管什么                                                 | 默认                                          |
+| ----------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------- |
+| **policy**  | `readonly` / `ask` / `allow` / `trust`                                  | 工具**能不能做**（按 risk：read/write/exec/net） | `ask`                                       |
 | **sandbox** | `read-only` / `workspace-write` / `danger-full-access` + `sandboxShell` | 命令**在哪跑**（OS 级隔离）                      | `workspace-write` + `sandboxShell: false` |
 
 > 默认写成"能干活"：主会话与员工都能写工作区、都能跑 shell（`sandboxShell: false` = 审批即边界）。
@@ -205,20 +208,20 @@ danger-full-access → 放行（backend=none）
 
 ### 4.4 安全边界：哪些是真隔离，哪些只是约定
 
-| 层                       | 是不是边界                       | 靠什么                                                                                   |
-| ------------------------ | -------------------------------- | ---------------------------------------------------------------------------------------- |
-| policy 路径围栏          | **语义边界**，不是 OS 沙箱 | 工具实现里判断路径是否在 cwd 内                                                          |
-| `policy=trust`           | **不是边界**（主动放弃）   | 不审批 + 沙箱强制 `danger-full-access`；写 / 删 / 执行不再有任何围栏                |
-| `run_shell`（Windows） | **审批即边界**             | policy + 人工确认；`sandboxShell:false`                                                |
-| `workflow`             | **真边界**（文件级）       | `node --permission` 子进程，无 fs 权限即 `ERR_ACCESS_DENIED`                         |
-| shell（Linux/macOS）     | 真边界                           | bwrap / sandbox-exec（`detectBackend()` 自动选）                                       |
-| 员工会话                 | **会话隔离，不是权限隔离** | 员工与主会话同 OS 用户、默认 `policy=allow`；`session_*` 只放行自己的会话              |
-| 任务板 / 记忆            | 同用户可读                       | 落盘在 `sessions/team/tasks/`、`memory/`；不是权限边界，是"同一用户内的隔离"          |
-| Webhook 触发             | **部分**                         | `POST /api/hooks/task` 必须带 `triggers.webhookToken`（或 `HARNESS_TRIGGER_TOKEN`），不配默认 401 |
-| 文件投递箱               | **信任本地文件**                 | `sessions/inbox/` 里的文件视为可信来源；规则门只保证"能解析出任务书"                     |
-| MCP / LSP 子进程         | **不是**                   | 环境清洗（剔除 `KEY/PASSWORD/SECRET/TOKEN` + `HARNESS_*`），但仍继承父进程的文件权限 |
-| 联网外发                 | 部分                             | 只能抓会话中出现过的 URL（防外泄）；服务端拒私有地址（实测 `127.0.0.1` → 403）        |
-| 日志                     | 不是                             | 完整记录命令与输出 → **别把密钥放进命令**                                         |
+| 层                       | 是不是边界                       | 靠什么                                                                                                  |
+| ------------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| policy 路径围栏          | **语义边界**，不是 OS 沙箱 | 工具实现里判断路径是否在 cwd 内                                                                         |
+| `policy=trust`         | **不是边界**（主动放弃）   | 不审批 + 沙箱强制 `danger-full-access`；写 / 删 / 执行不再有任何围栏                                  |
+| `run_shell`（Windows） | **审批即边界**             | policy + 人工确认；`sandboxShell:false`                                                               |
+| `workflow`             | **真边界**（文件级）       | `node --permission` 子进程，无 fs 权限即 `ERR_ACCESS_DENIED`                                        |
+| shell（Linux/macOS）     | 真边界                           | bwrap / sandbox-exec（`detectBackend()` 自动选）                                                      |
+| 员工会话                 | **会话隔离，不是权限隔离** | 员工与主会话同 OS 用户、默认 `policy=allow`；`session_*` 只放行自己的会话                           |
+| 任务板 / 记忆            | 同用户可读                       | 落盘在 `sessions/team/tasks/`、`memory/`；不是权限边界，是"同一用户内的隔离"                        |
+| Webhook 触发             | **部分**                   | `POST /api/hooks/task` 必须带 `triggers.webhookToken`（或 `HARNESS_TRIGGER_TOKEN`），不配默认 401 |
+| 文件投递箱               | **信任本地文件**           | `sessions/inbox/` 里的文件视为可信来源；规则门只保证"能解析出任务书"                                  |
+| MCP / LSP 子进程         | **不是**                   | 环境清洗（剔除 `KEY/PASSWORD/SECRET/TOKEN` + `HARNESS_*`），但仍继承父进程的文件权限                |
+| 联网外发                 | 部分                             | 只能抓会话中出现过的 URL（防外泄）；服务端拒私有地址（实测 `127.0.0.1` → 403）                       |
+| 日志                     | 不是                             | 完整记录命令与输出 → **别把密钥放进命令**                                                        |
 
 ### 4.5 长期员工（staff，默认关闭）
 
@@ -241,12 +244,12 @@ danger-full-access → 放行（backend=none）
 主会话和员工**默认全局可写**（`workspace-write`），用起来顺手；需要收窄能力时，在**创建子代理那一刻**授予。
 `subagent` / `subagent_fork` 可带 `sandbox`（`read-only` / `workspace-write` / `danger-full-access`）：
 
-| 创建者当前能力 | 授予 | 子代理实际得到 |
-| --- | --- | --- |
-| `workspace-write` | 不传 | `workspace-write`（继承） |
-| `workspace-write` | `read-only` | `read-only`（例如派个只读检索子代理） |
+| 创建者当前能力      | 授予                   | 子代理实际得到                            |
+| ------------------- | ---------------------- | ----------------------------------------- |
+| `workspace-write` | 不传                   | `workspace-write`（继承）               |
+| `workspace-write` | `read-only`          | `read-only`（例如派个只读检索子代理）   |
 | `workspace-write` | `danger-full-access` | `workspace-write`（**不能提权**） |
-| `read-only` | 任意 | `read-only` |
+| `read-only`       | 任意                   | `read-only`                             |
 
 三级同理：员工 → 其子代理 → 孙代理，逐级只能收窄。实现是 `narrowerMode(父级生效模式, 授予)`。
 
@@ -279,6 +282,7 @@ danger-full-access → 放行（backend=none）
      -Headers @{ 'x-trigger-token'='你的token' } -ContentType 'application/json; charset=utf-8' `
      -Body ([Text.Encoding]::UTF8.GetBytes($body))
    ```
+
    同一 body 幂等；不配 token 时接口默认 401（安全默认）。
 3. **定时生产者**：leader 用 `trigger_timer_create`（`every_minutes` 周期，或 `at` 一次性 ISO），到点**只写任务板**，不是"到点自检"；列表/取消用 `trigger_timer_list` / `trigger_timer_cancel`。
 
@@ -302,12 +306,12 @@ danger-full-access → 放行（backend=none）
 
 记忆是**派生视图**，真源仍是会话日志（L0）：`events.jsonl` 追加，压缩/归档只改投影，不删原文。
 
-| 层 | 是什么 | 落盘 | 进上下文的方式 |
-| --- | --- | --- | --- |
-| **L3** | 身份画像：我是谁、我们是什么关系、当前阶段、长期约束 | `memory/L3-team.md`（员工角色在 `memory/L3-role/`），历史在 `L3-history.jsonl` | **常驻注入**，≤1200 字符；超长拒绝写入。Web 记忆看板可直接编辑保存 |
-| **L2** | 场景记忆：一个客户 / 项目 / 研究方向的来龙去脉 | `memory/L2/<role>/<client>.md`，索引 `L2-index.jsonl`，旧版本在 `L2/.history/`，冷归档在 `L2-archive/` | 按需 `memory_recall` |
-| **L1** | 原子事实：分**关键词条目（kind=keyword）**与**结论条目（kind=conclusion）** | `memory/L1.jsonl`（已转正）、`L1-candidates.jsonl`（候选）、`L1-archive-YYYY-MM.jsonl`（按月归档） | 按需 `memory_search`，`memory_trace` 可回到 L0 原文 |
-| **craft** | 技能沉淀：命令 / 做事方式 / 常用路径 / 环境事实 / 现有技能索引 | `memory/craft.jsonl` | **不常驻**，`craft_search` 找到再 `craft_read` |
+| 层              | 是什么                                                                                  | 落盘                                                                                                           | 进上下文的方式                                                            |
+| --------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| **L3**    | 身份画像：我是谁、我们是什么关系、当前阶段、长期约束                                    | `memory/L3-team.md`（员工角色在 `memory/L3-role/`），历史在 `L3-history.jsonl`                           | **常驻注入**，≤1200 字符；超长拒绝写入。Web 记忆看板可直接编辑保存 |
+| **L2**    | 场景记忆：一个客户 / 项目 / 研究方向的来龙去脉                                          | `memory/L2/<role>/<client>.md`，索引 `L2-index.jsonl`，旧版本在 `L2/.history/`，冷归档在 `L2-archive/` | 按需 `memory_recall`                                                    |
+| **L1**    | 原子事实：分**关键词条目（kind=keyword）**与**结论条目（kind=conclusion）** | `memory/L1.jsonl`（已转正）、`L1-candidates.jsonl`（候选）、`L1-archive-YYYY-MM.jsonl`（按月归档）       | 按需 `memory_search`，`memory_trace` 可回到 L0 原文                   |
+| **craft** | 技能沉淀：命令 / 做事方式 / 常用路径 / 环境事实 / 现有技能索引                          | `memory/craft.jsonl`                                                                                         | **不常驻**，`craft_search` 找到再 `craft_read`                  |
 
 - **L0 → L1**：压缩（手动 / 自动）把原文从 surface 遮蔽时，宿主调用 `distill`，从被遮蔽的 L0 原文提取**关键词 / 关键结论**（而不是把一段对话压成几条事件）。每块最多 12 条结论 + 8 个关键词，单次最多 96 + 64。
 - **L1 转正**：默认先进候选池；同一事实被独立蒸馏 ≥2 次自动转正，也可用 `memory_promote` 手动批量晋升；`memory_forget` 标记失效（不物理删）；`memory_gc` 清理。
@@ -326,6 +330,7 @@ danger-full-access → 放行（backend=none）
 它**只改提示词、不删工具**：需要时主 agent 仍可直接动手。
 
 关掉：`"leadCoordinator": false` 或 `HARNESS_LEAD_COORDINATOR=0`。
+
 ---
 
 ## 五、日志真源在哪（最重要的一节）
@@ -334,26 +339,26 @@ danger-full-access → 放行（backend=none）
 
 ### 5.1 目录
 
-| 路径                               | 是什么                                              | 位置由谁决定                                  |
-| ---------------------------------- | --------------------------------------------------- | --------------------------------------------- |
-| `<项目根>\sessions\s_<id>.jsonl` | **活动段：事件日志（真源）**，一行一个事件    | `HARNESS_SESSIONS_DIR` 可覆盖（默认项目根） |
-| `...\sessions\<id>.seg-NNNN.jsonl` | **封存段**：按条数 / 字节 / turn 边界滚动 | 同上 |
-| `...\sessions\<id>.segments.json` / `<id>.compactions.jsonl` | 分段清单 / 压缩台账（sha256、水位） | 同上 |
-| `...\sessions\archive\<id>\*.jsonl.gz` | `/archive` 冷归档过的封存段 | 同上 |
-| `...\sessions\attachments\`      | 图片附件（内容寻址）                                | **跟随 `cwd`**                        |
-| `...\sessions\shell-output\`     | 长命令输出 / 后台任务日志                           | **跟随 `cwd`**                        |
-| `...\sessions\subagent-output\`  | 子代理超长报告（完整版）                            | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\team\tasks\`       | 任务板（staff 模式）                                | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\triggers\`         | 触发事件 / 定时生产者                               | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\inbox\`（+`processed/` `failed/`） | 文件投递箱与处理结果                | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\schedules.json`    | Host 级定时任务（Web 才创建）                       | **跟随 `cwd`**                        |
-| `...\sessions\human-activity.json` | 跨进程人工活动打点（定时任务 `require_idle` 靠它判断"人还在不在"） | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\last-active-session.json` | 用户最后使用的会话（调度 `this_session` 投递用） | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\approvals.json`    | Web"这条命令别再问"的永久批准                       | 跟随 `SESSIONS_DIR`                         |
-| `...\sessions\index.json`        | 会话整理状态（标题 / 归档），**不是**对话内容 | 跟随 `SESSIONS_DIR`                         |
-| `<项目根>\memory\` | 分层长期记忆：`L3-team.md`、`L2/`、`L1*.jsonl`、`craft.jsonl`、索引 | `PROJECT_ROOT` 或 `HARNESS_MEMORY_DIR` |
-| `...\sessions\staff\reports\` | 员工汇报队列（`reportTo` 指向非当前会话时，等目标会话下一轮注入） | 跟随 `SESSIONS_DIR` |
-| `<项目根>\blobs\` | tool/result 超过 32KB 的正文外置（sha256 寻址，幂等） | `SESSIONS_DIR` 的同级目录 |
+| 路径                                                             | 是什么                                                                      | 位置由谁决定                                  |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------- | --------------------------------------------- |
+| `<项目根>\sessions\s_<id>.jsonl`                               | **活动段：事件日志（真源）**，一行一个事件                            | `HARNESS_SESSIONS_DIR` 可覆盖（默认项目根） |
+| `...\sessions\<id>.seg-NNNN.jsonl`                             | **封存段**：按条数 / 字节 / turn 边界滚动                             | 同上                                          |
+| `...\sessions\<id>.segments.json` / `<id>.compactions.jsonl` | 分段清单 / 压缩台账（sha256、水位）                                         | 同上                                          |
+| `...\sessions\archive\<id>\*.jsonl.gz`                         | `/archive` 冷归档过的封存段                                               | 同上                                          |
+| `...\sessions\attachments\`                                    | 图片附件（内容寻址）                                                        | **跟随 `cwd`**                        |
+| `...\sessions\shell-output\`                                   | 长命令输出 / 后台任务日志                                                   | **跟随 `cwd`**                        |
+| `...\sessions\subagent-output\`                                | 子代理超长报告（完整版）                                                    | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\team\tasks\`                                     | 任务板（staff 模式）                                                        | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\triggers\`                                       | 触发事件 / 定时生产者                                                       | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\inbox\`（+`processed/` `failed/`）           | 文件投递箱与处理结果                                                        | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\schedules.json`                                  | Host 级定时任务（Web 才创建）                                               | **跟随 `cwd`**                        |
+| `...\sessions\human-activity.json`                             | 跨进程人工活动打点（定时任务 `require_idle` 靠它判断"人还在不在"）        | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\last-active-session.json`                        | 用户最后使用的会话（调度 `this_session` 投递用）                          | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\approvals.json`                                  | Web"这条命令别再问"的永久批准                                               | 跟随 `SESSIONS_DIR`                         |
+| `...\sessions\index.json`                                      | 会话整理状态（标题 / 归档），**不是**对话内容                         | 跟随 `SESSIONS_DIR`                         |
+| `<项目根>\memory\`                                             | 分层长期记忆：`L3-team.md`、`L2/`、`L1*.jsonl`、`craft.jsonl`、索引 | `PROJECT_ROOT` 或 `HARNESS_MEMORY_DIR`    |
+| `...\sessions\staff\reports\`                                  | 员工汇报队列（`reportTo` 指向非当前会话时，等目标会话下一轮注入）         | 跟随 `SESSIONS_DIR`                         |
+| `<项目根>\blobs\`                                              | tool/result 超过 32KB 的正文外置（sha256 寻址，幂等）                       | `SESSIONS_DIR` 的同级目录                   |
 
 默认 `cwd` = 项目根，所以都在 `<项目根>\sessions\` 下。
 ⚠️ **一旦用 `--cwd` 换目录，它们会分裂**：jsonl 仍跟随 `SESSIONS_DIR`，附件 / 长输出 / 定时任务跑到新 cwd 的 `sessions\` 里。
@@ -368,25 +373,25 @@ node src/main.ts --resume s_xxxx           # 继续某个会话（只恢复历�
 
 REPL 命令（`/help` 同 `node src/main.ts --help`）：
 
-| 命令 | 作用 |
-| --- | --- |
-| `/help` / `/exit` / `/quit` | 帮助 / 退出（EOF 同） |
-| `/tools` | 列出当前注册的工具（含 risk） |
-| `/prompt` | 系统提示词段位（段 id、字符数、准入次数） |
-| `/stats` | 轮次 / 步数 / token / 压缩次数 |
-| `/surface` | 当前 surface（模型真正看到的消息） |
-| `/anchors` | 约束锚点（含已撤回的） |
-| `/agents` | 活跃子代理 |
-| `/staff` | `list` / `hire <名字> <角色> [第一件事]` / `say <名字> <任务>` / `fire <名字>`（需开启 staff） |
-| `/tasks` | 任务板状态（需开启 staff） |
-| `/triggers` | 触发事件 + 定时生产者（需开启 staff + triggers） |
-| `/sessions` | 会话列表（隐藏员工会话） |
-| `/chapter <id>` | 从旧会话 handoff 开新章节（旧会话不删） |
-| `/archive <id>` | 把该会话已封存段 gzip 冷归档 |
-| `/policy [name]` | 查看 / 切换策略（`readonly/ask/allow/trust`） |
-| `/model [name]` | 查看 / 切换模型 |
-| `/sandbox [mode]` | 查看 / 切换沙箱（`read-only/workspace-write/danger-full-access`） |
-| `/plan [off\|任务]` | 进入 / 退出计划模式 |
+| 命令                              | 作用                                                                                                   |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `/help` / `/exit` / `/quit` | 帮助 / 退出（EOF 同）                                                                                  |
+| `/tools`                        | 列出当前注册的工具（含 risk）                                                                          |
+| `/prompt`                       | 系统提示词段位（段 id、字符数、准入次数）                                                              |
+| `/stats`                        | 轮次 / 步数 / token / 压缩次数                                                                         |
+| `/surface`                      | 当前 surface（模型真正看到的消息）                                                                     |
+| `/anchors`                      | 约束锚点（含已撤回的）                                                                                 |
+| `/agents`                       | 活跃子代理                                                                                             |
+| `/staff`                        | `list` / `hire <名字> <角色> [第一件事]` / `say <名字> <任务>` / `fire <名字>`（需开启 staff） |
+| `/tasks`                        | 任务板状态（需开启 staff）                                                                             |
+| `/triggers`                     | 触发事件 + 定时生产者（需开启 staff + triggers）                                                       |
+| `/sessions`                     | 会话列表（隐藏员工会话）                                                                               |
+| `/chapter <id>`                 | 从旧会话 handoff 开新章节（旧会话不删）                                                                |
+| `/archive <id>`                 | 把该会话已封存段 gzip 冷归档                                                                           |
+| `/policy [name]`                | 查看 / 切换策略（`readonly/ask/allow/trust`）                                                        |
+| `/model [name]`                 | 查看 / 切换模型                                                                                        |
+| `/sandbox [mode]`               | 查看 / 切换沙箱（`read-only/workspace-write/danger-full-access`）                                    |
+| `/plan [off\|任务]`              | 进入 / 退出计划模式                                                                                    |
 
 - **系统提示词是段位化的**（`src/core/system-prompt.ts`）：身份 → 任务级纪律（委派/做事原则/风险判断/工具纪律/验证/排障/上下文/提问）→ 编码流程 → 各工具自带说明 → 输出规范/汇报节奏。`/prompt` 会列出每段 id 与字符数。
 - 纪律段按能力条件渲染：没有 `run_shell` 用"无命令验证"版、没有 `ask_user` 用"先假设再说明"版、关闭压缩/剪枝后"上下文纪律"整段消失。
@@ -403,22 +408,22 @@ REPL 命令（`/help` 同 `node src/main.ts --help`）：
 
 ## 六、排障速查
 
-| 症状                                  | 先看什么                                                                                                         |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| 启动即崩、`Unhandled 'error' event` | **端口被占**（EADDRINUSE）。换 `PORT` 或关旧实例                                                         |
-| "用着用着突然不动"                    | 多半是 `max_tokens` 截断 / 空回复 / 正卡在审批或提问（页面无提示时先看终端 stderr）                            |
-| 工具被拒绝                            | 读 `tool_result` 里的**理由**：policy 拒绝、沙箱 `SANDBOX_UNAVAILABLE`、还是用户拒绝——三者要分清     |
-| 模型说没这个工具                      | 工具是"有条件才注册"：没 key 不注册 `web_*`、没配 `lspServers` 不注册 `lsp`、非 TTY 不注册 `ask_user`、`staff`/`triggers` 没开不注册对应工具 |
-| `run_shell` 超时                    | heredoc/多行字符串吞了哨兵行；或沙箱受限模式没有后端（Windows 上要 `sandboxShell:false`）                      |
-| 员工不响应 / 任务不派发               | 先 `/staff` 看员工是否在线、`/tasks` 看任务状态；派发需要 `staff.enabled=true` 且员工空闲；检查租约/停滞参数      |
-| webhook 触发返回 401                 | 没配 `triggers.webhookToken`（或 `HARNESS_TRIGGER_TOKEN`）；配置后重新请求                                     |
-| 投了文件没反应                        | `staff.enabled` 与 `triggers.enabled` 都要开；看 `sessions/inbox/` 是否在处理、`processed/` 或 `failed/`       |
-| 记忆没积累                            | 只在**压缩**时 distill；确认 `memory` / `memoryDistillOnCompact` 打开、L2 阈值是否达到、`memory_status` 计数   |
-| 记忆看板不刷新 | 看板靠 SSE 的 `memory/*` 事件刷新；确认页面连接没断、`memory/` 目录可写 |
-| 员工汇报没收到 | 员工 `reportTo` 可能指向别的会话：看 `sessions/staff/reports/` 队列，或用 `/staff` / 看板把汇报对象改回当前会话 |
-| 会话文件越来越大                      | 活动段会自动封存（`*.seg-NNNN.jsonl`）；冷归档用 `/archive <id>` 或 Web 归档；`sessions\*.jsonl` 别手删        |
-| 子代理报告结尾像被截断                | 先看通知里的"报告共 N 字符"：超出 `subagentReportChars`（默认 12000）的部分在 `sessions/subagent-output/` 里 |
-| 定时任务误触发 / 该跑不跑 | `require_idle` 看的是**跨进程**人工活动：CLI 发消息、Web 页面可见时的心跳都算"人在"；页面可见时不会触发，切后台/关页面超过 `idle_after_ms` 才跑。查 `sessions\human-activity.json` 时间戳。投递目标：`this_session` 追加到你最后使用的会话（打点 `sessions\last-active-session.json`）；`new` 才另开会话 |
+| 症状                                  | 先看什么                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 启动即崩、`Unhandled 'error' event` | **端口被占**（EADDRINUSE）。换 `PORT` 或关旧实例                                                                                                                                                                                                                                                                   |
+| "用着用着突然不动"                    | 多半是 `max_tokens` 截断 / 空回复 / 正卡在审批或提问（页面无提示时先看终端 stderr）                                                                                                                                                                                                                                      |
+| 工具被拒绝                            | 读 `tool_result` 里的**理由**：policy 拒绝、沙箱 `SANDBOX_UNAVAILABLE`、还是用户拒绝——三者要分清                                                                                                                                                                                                               |
+| 模型说没这个工具                      | 工具是"有条件才注册"：没 key 不注册 `web_*`、没配 `lspServers` 不注册 `lsp`、非 TTY 不注册 `ask_user`、`staff`/`triggers` 没开不注册对应工具                                                                                                                                                                   |
+| `run_shell` 超时                    | heredoc/多行字符串吞了哨兵行；或沙箱受限模式没有后端（Windows 上要 `sandboxShell:false`）                                                                                                                                                                                                                                |
+| 员工不响应 / 任务不派发               | 先 `/staff` 看员工是否在线、`/tasks` 看任务状态；派发需要 `staff.enabled=true` 且员工空闲；检查租约/停滞参数                                                                                                                                                                                                         |
+| webhook 触发返回 401                  | 没配 `triggers.webhookToken`（或 `HARNESS_TRIGGER_TOKEN`）；配置后重新请求                                                                                                                                                                                                                                             |
+| 投了文件没反应                        | `staff.enabled` 与 `triggers.enabled` 都要开；看 `sessions/inbox/` 是否在处理、`processed/` 或 `failed/`                                                                                                                                                                                                         |
+| 记忆没积累                            | 只在**压缩**时 distill；确认 `memory` / `memoryDistillOnCompact` 打开、L2 阈值是否达到、`memory_status` 计数                                                                                                                                                                                                   |
+| 记忆看板不刷新                        | 看板靠 SSE 的 `memory/*` 事件刷新；确认页面连接没断、`memory/` 目录可写                                                                                                                                                                                                                                                |
+| 员工汇报没收到                        | 员工 `reportTo` 可能指向别的会话：看 `sessions/staff/reports/` 队列，或用 `/staff` / 看板把汇报对象改回当前会话                                                                                                                                                                                                      |
+| 会话文件越来越大                      | 活动段会自动封存（`*.seg-NNNN.jsonl`）；冷归档用 `/archive <id>` 或 Web 归档；`sessions\*.jsonl` 别手删                                                                                                                                                                                                              |
+| 子代理报告结尾像被截断                | 先看通知里的"报告共 N 字符"：超出 `subagentReportChars`（默认 12000）的部分在 `sessions/subagent-output/` 里                                                                                                                                                                                                           |
+| 定时任务误触发 / 该跑不跑             | `require_idle` 看的是**跨进程**人工活动：CLI 发消息、Web 页面可见时的心跳都算"人在"；页面可见时不会触发，切后台/关页面超过 `idle_after_ms` 才跑。查 `sessions\human-activity.json` 时间戳。投递目标：`this_session` 追加到你最后使用的会话（打点 `sessions\last-active-session.json`）；`new` 才另开会话 |
 
 ---
 
